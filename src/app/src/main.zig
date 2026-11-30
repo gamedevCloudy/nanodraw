@@ -12,6 +12,14 @@ pub const std_options: std.Options = .{ .logFn = log.logFn, .log_level = .debug 
 const default_port = 7411;
 
 pub fn main(init: std.process.Init) !void {
+    if (mcpMode(init)) {
+        const port = portFromEnv(init) catch {
+            std.log.err("bad EXCALIDRAW_WS_PORT", .{});
+            std.process.exit(1);
+        };
+        const mcp = @import("mcp.zig");
+        return mcp.run(init.gpa, init.io, port, @import("build_options").version);
+    }
     const gpa = init.gpa;
     // NANODRAW_DATA_DIR keeps tests and parallel runs off the real history.
     const app_data = if (init.environ_map.get("NANODRAW_DATA_DIR")) |d| try gpa.dupe(u8, d) else try nanoui.path(gpa, .data, "nanodraw");
@@ -30,15 +38,23 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(1);
     };
 
-    std.log.info("boot: nanodraw {s}, data {s}, port {d}", .{ @import("build_options").version, app_data, port });
+    n.version = @import("build_options").version;
+    std.log.info("boot: nanodraw {s}, data {s}, port {d}, mcp http://127.0.0.1:{d}/mcp", .{ n.version, app_data, port, port });
 
     // The token travels in the URL hash; the page sends it as a Bearer header.
     const url = try std.fmt.allocPrint(gpa, "http://127.0.0.1:{d}/#{s}", .{ port, n.token });
     try ui.init(init, url, &mailbox); // windows exist before any thread emits
 
     (try std.Thread.spawn(.{}, net.Net.serve, .{&n})).detach();
-    (try std.Thread.spawn(.{}, coreLoop, .{ gpa, &c, &mailbox, &n })).detach();
+    (try std.Thread.spawn(.{}, coreLoop, .{ gpa, &c, &mailbox })).detach();
     ui.run();
+}
+
+fn mcpMode(init: std.process.Init) bool {
+    var it = std.process.Args.Iterator.init(init.minimal.args);
+    _ = it.next();
+    while (it.next()) |a| if (std.mem.eql(u8, a, "--mcp")) return true;
+    return false;
 }
 
 fn portFromEnv(init: std.process.Init) !u16 {
@@ -46,8 +62,8 @@ fn portFromEnv(init: std.process.Init) !u16 {
     return std.fmt.parseInt(u16, s, 10) catch error.InvalidPort;
 }
 
-fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox, n: *net.Net) void {
-    dispatch(gpa, c, n); // initial effects (first view, etc.)
+fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox) void {
+    dispatch(c); // initial effects (first view, etc.)
     while (true) {
         if (mb.wait(250)) |ev| {
             c.handle(ev);
@@ -57,20 +73,14 @@ fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox, n: *net.Ne
             }
         }
         c.tick(std.Io.Clock.real.now(store.io()).toMilliseconds());
-        dispatch(gpa, c, n);
+        dispatch(c);
     }
 }
 
-fn dispatch(gpa: std.mem.Allocator, c: *core.Core, n: *net.Net) void {
+fn dispatch(c: *core.Core) void {
     for (c.takeEffects()) |eff| switch (eff) {
         .canvas => |req| ui.sendCanvas(req),
         .view => |vm| ui.publish(vm),
-        .ws_send => |s| {
-            n.send(s.conn, s.frame);
-            gpa.free(s.frame);
-        },
-        .ws_ping => |id| n.ping(id),
-        .ws_close => |id| n.close(id),
         .exit => {
             std.log.info("exit", .{});
             std.process.exit(0);

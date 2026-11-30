@@ -1,20 +1,18 @@
-//! Loopback listener: embedded assets, /doc/:id, /rpc/:id, /logs, and the /mcp WebSocket.
-//! Hand-rolled HTTP/1.1 + RFC 6455 over std.Io.net (std.http moves between Zig releases).
-//! shortcut: one request per connection (Connection: close), net.mu held across WS writes; upgrade if a slow peer matters.
+//! Loopback listener: embedded assets, /doc/:id, /rpc/:id, /logs, and POST /mcp.
+//! Hand-rolled HTTP/1.1 over std.Io.net (std.http moves between Zig releases).
+//! shortcut: one request per connection (Connection: close); upgrade if a slow peer matters.
 const std = @import("std");
 const core = @import("core.zig");
 const protocol = @import("protocol.zig");
 const store = @import("store.zig");
 const assets = @import("assets");
 const applog = @import("log.zig");
+const mcp = @import("mcp.zig");
 
 const log = std.log.scoped(.net);
 const netio = std.Io.net;
-const ConnId = core.ConnId;
 const max_head = 16 * 1024;
 const max_body = 256 * 1024 * 1024; // scenes with embedded images
-const max_msg = 64 * 1024 * 1024;
-const ws_guid = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const blank_scene = "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"nanodraw\",\"elements\":[],\"appState\":{},\"files\":{}}";
 
 pub const Net = struct {
@@ -23,9 +21,7 @@ pub const Net = struct {
     port: u16,
     mailbox: *core.Mailbox,
     token: [32]u8, // per-boot bearer token; main.zig puts it in the page URL hash
-    mu: std.Io.Mutex = .init, // guards conns and serializes every WS write
-    conns: std.AutoHashMapUnmanaged(ConnId, netio.Stream) = .empty,
-    next_conn: std.atomic.Value(u32) = std.atomic.Value(u32).init(1),
+    version: []const u8 = "0.1.0",
 
     pub fn listen(gpa: std.mem.Allocator, port: u16, mailbox: *core.Mailbox) !Net {
         const addr: netio.IpAddress = .{ .ip4 = .loopback(port) };
@@ -57,43 +53,6 @@ pub const Net = struct {
         }
     }
 
-    pub fn send(self: *Net, conn: ConnId, frame: []const u8) void {
-        self.writeFrame(conn, 1, frame);
-    }
-
-    pub fn ping(self: *Net, conn: ConnId) void {
-        self.writeFrame(conn, 9, "");
-    }
-
-    pub fn close(self: *Net, conn: ConnId) void {
-        self.writeFrame(conn, 8, &.{ 0x03, 0xe8 });
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        if (self.conns.get(conn)) |s| s.shutdown(io(), .both) catch {};
-    }
-
-    fn writeFrame(self: *Net, conn: ConnId, op: u8, payload: []const u8) void {
-        self.mu.lockUncancelable(io());
-        defer self.mu.unlock(io());
-        const s = self.conns.get(conn) orelse return;
-        var h: [10]u8 = undefined;
-        h[0] = 0x80 | op;
-        var n: usize = 2;
-        if (payload.len < 126) {
-            h[1] = @intCast(payload.len);
-        } else if (payload.len < 65536) {
-            h[1] = 126;
-            std.mem.writeInt(u16, h[2..4], @intCast(payload.len), .big);
-            n = 4;
-        } else {
-            h[1] = 127;
-            std.mem.writeInt(u64, h[2..10], payload.len, .big);
-            n = 10;
-        }
-        writeAll(s, h[0..n]) catch return;
-        writeAll(s, payload) catch return;
-    }
-
     fn handleConn(self: *Net, stream: netio.Stream) void {
         defer stream.close(io());
         const buf = self.gpa.alloc(u8, max_head) catch return;
@@ -112,7 +71,7 @@ pub const Net = struct {
         log.debug("{s} {s}", .{ method, path });
 
         if (!self.hostOk(head)) return respond(r.stream, 403, "text/plain", "bad host");
-        if (std.mem.eql(u8, path, "/mcp")) return self.mcp(r, head);
+        if (std.mem.eql(u8, path, "/mcp")) return self.mcpPost(r, head, method);
         if (std.mem.startsWith(u8, path, "/doc/") or std.mem.startsWith(u8, path, "/rpc/")) {
             if (!self.authOk(head)) return respond(r.stream, 403, "text/plain", "forbidden");
             return self.data(r, head, method, path);
@@ -203,98 +162,50 @@ pub const Net = struct {
         return respond(s, if (slot.value) 204 else 404, "text/plain", "");
     }
 
-    fn mcp(self: *Net, r: *Reader, head: []const u8) !void {
+    fn mcpPost(self: *Net, r: *Reader, head: []const u8, method: []const u8) !void {
         const s = r.stream;
-        // Browsers always send Origin on WS upgrades; the node `ws` sidecar does not.
+        // Browsers send Origin. --mcp does not, and it does not know the bearer token.
         if (header(head, "Origin") != null) return respond(s, 403, "text/plain", "origin not allowed");
-        const up = header(head, "Upgrade") orelse return respond(s, 400, "text/plain", "upgrade required");
-        const key = header(head, "Sec-WebSocket-Key") orelse return respond(s, 400, "text/plain", "no key");
-        if (!std.ascii.eqlIgnoreCase(up, "websocket")) return respond(s, 400, "text/plain", "upgrade required");
-
-        var sha = std.crypto.hash.Sha1.init(.{});
-        sha.update(key);
-        sha.update(ws_guid);
-        var digest: [20]u8 = undefined;
-        sha.final(&digest);
-        var accept: [28]u8 = undefined;
-        _ = std.base64.standard.Encoder.encode(&accept, &digest);
-        var resp: [160]u8 = undefined;
-        const out = try std.fmt.bufPrint(&resp, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n", .{accept});
-        try writeAll(s, out);
-
-        const id = self.next_conn.fetchAdd(1, .monotonic);
-        self.mu.lockUncancelable(io());
-        self.conns.put(self.gpa, id, s) catch {
-            self.mu.unlock(io());
-            return error.OutOfMemory;
+        if (!std.mem.eql(u8, method, "POST")) return respond(s, 405, "text/plain", "method not allowed");
+        const len = std.fmt.parseInt(usize, header(head, "Content-Length") orelse "", 10) catch return respond(s, 411, "text/plain", "length required");
+        if (len > max_body) return respond(s, 413, "text/plain", "too large");
+        const body = try self.gpa.alloc(u8, len);
+        r.readExact(body) catch |e| {
+            self.gpa.free(body);
+            return e;
         };
-        self.mu.unlock(io());
-        self.mailbox.post(.{ .mcp_open = id });
-        defer {
-            self.mu.lockUncancelable(io());
-            _ = self.conns.remove(id);
-            self.mu.unlock(io());
-            self.mailbox.post(.{ .mcp_closed = id });
-        }
-
-        var msg: std.ArrayList(u8) = .empty;
-        defer msg.deinit(self.gpa);
-        while (true) {
-            var h: [2]u8 = undefined;
-            try r.readExact(&h);
-            const fin = h[0] & 0x80 != 0;
-            const op = h[0] & 0x0f;
-            var len: u64 = h[1] & 0x7f;
-            if (len == 126) {
-                var b: [2]u8 = undefined;
-                try r.readExact(&b);
-                len = std.mem.readInt(u16, &b, .big);
-            } else if (len == 127) {
-                var b: [8]u8 = undefined;
-                try r.readExact(&b);
-                len = std.mem.readInt(u64, &b, .big);
-            }
-            if (h[1] & 0x80 == 0) return error.UnmaskedFrame; // RFC 6455: clients must mask
-            var mask: [4]u8 = undefined;
-            try r.readExact(&mask);
-
-            if (op >= 8) {
-                if (len > 125) return error.BadFrame;
-                var p: [125]u8 = undefined;
-                const pl = p[0..@intCast(len)];
-                try r.readExact(pl);
-                unmask(pl, mask);
-                switch (op) {
-                    8 => return,
-                    9 => self.writeFrame(id, 10, pl),
-                    10 => self.mailbox.post(.{ .mcp_pong = id }),
-                    else => {},
-                }
-                continue;
-            }
-            if (msg.items.len + len > max_msg) return error.FrameTooLarge;
-            const old = msg.items.len;
-            try msg.resize(self.gpa, old + @as(usize, @intCast(len)));
-            try r.readExact(msg.items[old..]);
-            unmask(msg.items[old..], mask);
-            if (!fin) continue;
-            defer msg.clearRetainingCapacity();
-            const call = protocol.parseMcpCall(self.gpa, msg.items) catch |e| {
-                log.warn("mcp conn {d}: {s}", .{ id, @errorName(e) });
-                // no usable id on a bad envelope
-                const err = protocol.mcpErr(self.gpa, "", @errorName(e)) catch continue;
-                defer self.gpa.free(err);
-                self.writeFrame(id, 1, err);
-                continue;
+        // The running app is the MCP server. A JSON-RPC body is a client; anything else is the --mcp hop.
+        if (std.mem.indexOf(u8, body, "\"jsonrpc\"") != null) {
+            defer self.gpa.free(body);
+            const resp = mcp.handleHttp(self.gpa, io(), self.port, self.version, body) catch |e| {
+                log.warn("mcp: {s}", .{@errorName(e)});
+                return respond(s, 500, "text/plain", @errorName(e));
             };
-            self.mailbox.post(.{ .mcp_call = .{ .conn = id, .call = call } });
+            if (resp) |bytes| {
+                defer self.gpa.free(bytes);
+                return respond(s, 200, "application/json", bytes);
+            }
+            return respond(s, 202, "text/plain", "");
+        }
+        const call = protocol.parseMcpCall(self.gpa, body) catch |e| {
+            self.gpa.free(body);
+            log.warn("mcp: {s}", .{@errorName(e)});
+            return respond(s, 400, "text/plain", @errorName(e));
+        };
+        self.gpa.free(body);
+        self.gpa.free(call.ws_id);
+        var slot = core.Slot(core.McpOutcome){};
+        self.mailbox.post(.{ .mcp_call = .{ .method = call.method, .params = call.params, .out = &slot } });
+        slot.done.wait();
+        switch (slot.value) {
+            .ok => |bytes| {
+                defer self.gpa.free(bytes);
+                return respond(s, 200, "application/json", bytes);
+            },
+            .err => |msg| return respond(s, 500, "text/plain", msg),
         }
     }
 };
-
-fn unmask(p: []u8, mask: [4]u8) void {
-    for (p, 0..) |*c, i| c.* ^= mask[i % 4];
-}
 
 fn header(head: []const u8, name: []const u8) ?[]const u8 {
     var it = std.mem.splitSequence(u8, head, "\r\n");
@@ -309,6 +220,7 @@ fn header(head: []const u8, name: []const u8) ?[]const u8 {
 fn respond(s: netio.Stream, code: u16, ctype: []const u8, body: []const u8) !void {
     const reason = switch (code) {
         200 => "OK",
+        202 => "Accepted",
         204 => "No Content",
         400 => "Bad Request",
         403 => "Forbidden",
@@ -398,18 +310,114 @@ test "header lookup is case-insensitive and skips the request line" {
     try std.testing.expect(header(head, "Origin") == null);
 }
 
-test "shared WS fixture: every ws-calls.jsonl line parses" {
+test "POST /mcp rejects Origin and non-POST" {
     const gpa = std.testing.allocator;
-    const data = @embedFile("ws_calls");
-    var it = std.mem.tokenizeScalar(u8, data, '\n');
-    var n: usize = 0;
-    while (it.next()) |line| {
-        const c = try protocol.parseMcpCall(gpa, line);
-        gpa.free(c.ws_id);
-        gpa.free(c.params);
-        n += 1;
+    var mb = core.Mailbox.init(gpa);
+    var n = try Net.listen(gpa, 0, &mb);
+    defer n.server.deinit(io());
+    n.port = n.server.socket.address.getPort();
+    var buf: [512]u8 = undefined;
+    var req: [256]u8 = undefined;
+    const origin = try std.fmt.bufPrint(&req, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nOrigin: http://evil\r\nContent-Length: 2\r\n\r\n{{}}", .{n.port});
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, origin, &buf), "HTTP/1.1 403"));
+    const get = try std.fmt.bufPrint(&req, "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{n.port});
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, get, &buf), "HTTP/1.1 405"));
+}
+
+fn serveOne(n: *Net) void {
+    const s = n.server.accept(io()) catch return;
+    n.handleConn(s);
+}
+
+test "POST /mcp returns the slot body" {
+    const gpa = std.heap.smp_allocator;
+    var mb = core.Mailbox.init(gpa);
+    var n = try Net.listen(gpa, 0, &mb);
+    defer n.server.deinit(io());
+    n.port = n.server.socket.address.getPort();
+    const payload = "{\"id\":\"1\",\"method\":\"canvas.getScene\",\"params\":{}}";
+    const req = try std.fmt.allocPrint(gpa, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ n.port, payload.len, payload });
+    defer gpa.free(req);
+    const addr: netio.IpAddress = .{ .ip4 = .loopback(n.port) };
+    const c = try addr.connect(io(), .{ .mode = .stream });
+    defer c.close(io());
+    try writeAll(c, req);
+    const thr = try std.Thread.spawn(.{}, serveOne, .{&n});
+    const ev = mb.wait(2000) orelse return error.Timeout;
+    const m = ev.mcp_call;
+    try std.testing.expect(m.method == .get_scene);
+    try std.testing.expectEqualStrings("{}", m.params);
+    gpa.free(m.params);
+    m.out.value = .{ .ok = try gpa.dupe(u8, "{\"elements\":[]}") };
+    m.out.done.set();
+    thr.join();
+    var buf: [512]u8 = undefined;
+    var got: usize = 0;
+    while (true) {
+        const k = try readSome(c, buf[got..]);
+        if (k == 0) break;
+        got += k;
     }
-    try std.testing.expect(n >= 4);
+    const resp = buf[0..got];
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "{\"elements\":[]}") != null);
+}
+
+test "the running app answers MCP JSON-RPC on POST /mcp" {
+    const gpa = std.testing.allocator;
+    var mb = core.Mailbox.init(gpa);
+    var n = try Net.listen(gpa, 0, &mb);
+    defer n.server.deinit(io());
+    n.port = n.server.socket.address.getPort();
+    var buf: [8192]u8 = undefined;
+    var req: [512]u8 = undefined;
+    const list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    const list_req = try std.fmt.bufPrint(&req, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ n.port, list.len, list });
+    const listed = try testRequest(&n, list_req, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, listed, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, listed, "add_elements") != null);
+    const note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}";
+    const note_req = try std.fmt.bufPrint(&req, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ n.port, note.len, note });
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, note_req, &buf), "HTTP/1.1 202"));
+}
+
+test "a JSON-RPC tool call reaches core while the app is up" {
+    const gpa = std.heap.smp_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    var st = try store.Store.open(gpa, root);
+    defer st.close();
+    var mb = core.Mailbox.init(gpa);
+    var c = try core.Core.init(gpa, &st);
+    defer c.deinit();
+    var n = try Net.listen(gpa, 0, &mb);
+    defer n.server.deinit(io());
+    n.port = n.server.socket.address.getPort();
+    const payload = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"get_scene\",\"arguments\":{}}}";
+    const req = try std.fmt.allocPrint(gpa, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n{s}", .{ n.port, payload.len, payload });
+    defer gpa.free(req);
+    const addr: netio.IpAddress = .{ .ip4 = .loopback(n.port) };
+    const client = try addr.connect(io(), .{ .mode = .stream });
+    defer client.close(io());
+    try writeAll(client, req);
+    const outer = try std.Thread.spawn(.{}, serveOne, .{&n});
+    const inner = try std.Thread.spawn(.{}, serveOne, .{&n});
+    const ev = mb.wait(2000) orelse return error.Timeout;
+    c.handle(ev);
+    inner.join();
+    outer.join();
+    var buf: [1024]u8 = undefined;
+    var got: usize = 0;
+    while (got < buf.len) {
+        const k = try readSome(client, buf[got..]);
+        if (k == 0) break;
+        got += k;
+    }
+    const resp = buf[0..got];
+    try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.indexOf(u8, resp, "canvas not ready") != null);
 }
 
 /// One request over a real socket: the kernel queues the client side, then the test thread serves it.

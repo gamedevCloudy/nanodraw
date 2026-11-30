@@ -1,12 +1,13 @@
 //! The only mutator. Every file-lifecycle and MCP-routing transition lives in `Core.handle` (DESIGN Q2/Q3).
 //!
 //! Ownership contracts (the dispatcher in main.zig / net.zig / ui.zig must follow these):
-//! - `takeEffects()` slice is valid until the next `handle`/`tick` call. `ws_send.frame` is gpa-owned: the consumer frees it.
+//! - `takeEffects()` slice is valid until the next `handle`/`tick` call.
 //! - A `view` effect's memory is valid for roughly two further `takeEffects` cycles: `ui.publish` should copy what it keeps.
-//! - Event payloads are borrowed for the duration of `handle` (Core dupes what it keeps), EXCEPT `mcp_call.call` and
+//! - Event payloads are borrowed for the duration of `handle` (Core dupes what it keeps), EXCEPT `mcp_call.params` and
 //!   `rpc_result.bytes`, whose gpa-owned memory transfers to Core. `doc_write.bytes` stays owned by the poster (net).
-//! - `deinit()` frees pending calls, un-taken `ws_send` frames and the arenas; after `takeEffects` the consumer owns the frames.
+//! - `deinit()` frees pending calls and completes any MCP slot still waiting, then frees the arenas.
 //! - `rpc_params` hands the params (gpa-owned) to net, which frees them. It is one-shot per request.
+//! - An MCP slot is completed exactly once. `ok` bytes are gpa-owned by the waiter; `err` is a static string.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 const protocol = @import("protocol.zig");
@@ -20,13 +21,13 @@ pub const CanvasOp = protocol.CanvasOp;
 pub const CanvasReply = protocol.CanvasReply;
 pub const CanvasRequest = protocol.CanvasRequest;
 pub const McpMethod = protocol.McpMethod;
-pub const McpCall = protocol.McpCall;
 pub const Path = store_mod.Path;
 pub const Doc = store_mod.Doc;
 pub const Store = store_mod.Store;
 
-pub const ConnId = u32;
-pub const Origin = union(enum) { user, quit, mcp: struct { conn: ConnId, ws_id: []u8, method: McpMethod } };
+/// `ok` is gpa-owned by whoever waited on the slot. `err` is a static string.
+pub const McpOutcome = union(enum) { ok: []u8, err: []const u8 };
+pub const Origin = union(enum) { user, quit, mcp: *Slot(McpOutcome) };
 const Pending = struct { op: CanvasOp, origin: Origin, params: ?[]u8 = null, result: ?[]u8 = null };
 pub const UiError = struct { row: ?Path, msg: []const u8 }; // row = null -> banner
 /// One-shot completion flag; std.Thread.ResetEvent is gone in 0.17, so this wraps Io.Event with the process-wide Io.
@@ -58,23 +59,15 @@ pub const Event = union(enum) {
     doc_write: struct { doc: DocId, bytes: []u8, count: u32, out: *Slot(WriteOutcome) },
     rpc_params: struct { req: RequestId, out: *Slot(?[]u8) },
     rpc_result: struct { req: RequestId, bytes: []u8, out: *Slot(bool) },
-    mcp_open: ConnId,
-    mcp_call: struct { conn: ConnId, call: McpCall },
-    mcp_pong: ConnId,
-    mcp_closed: ConnId,
+    mcp_call: struct { method: McpMethod, params: []u8, out: *Slot(McpOutcome) },
 };
 pub const Effect = union(enum) {
     canvas: CanvasRequest,
     view: view.ViewModel,
-    ws_send: struct { conn: ConnId, frame: []u8 },
-    ws_ping: ConnId,
-    ws_close: ConnId,
     exit,
 };
 
 const max_pending = 64;
-const ping_every_ms = 5_000;
-const silent_ms = 15_000;
 const quit_grace_ms = 2_000;
 
 pub const Core = struct {
@@ -87,12 +80,10 @@ pub const Core = struct {
     docs: std.AutoHashMapUnmanaged(DocId, Doc) = .empty,
     active: DocId = 0,
     pending: std.AutoArrayHashMapUnmanaged(RequestId, Pending) = .empty,
-    conns: std.AutoHashMapUnmanaged(ConnId, i64) = .empty,
     canvas_ready: bool = false,
     err: ?UiError = null,
     quit_at: ?i64 = null,
     next_id: u32 = 1,
-    last_ping: i64 = 0,
     effects: std.ArrayList(Effect) = .empty,
 
     pub fn init(gpa: Allocator, store: *Store) !Core {
@@ -106,14 +97,12 @@ pub const Core = struct {
         return self;
     }
 
-    /// Frees everything Core owns: pending calls, un-taken ws_send frames, arenas. The owner of `store` closes it.
+    /// Frees everything Core owns, including pending calls. The owner of `store` closes it.
     pub fn deinit(self: *Core) void {
         for (self.pending.values()) |p| self.freePending(p);
         self.pending.deinit(self.gpa);
-        if (!self.taken) for (self.effects.items) |e| if (e == .ws_send) self.gpa.free(e.ws_send.frame);
         self.effects.deinit(self.gpa);
         self.docs.deinit(self.gpa);
-        self.conns.deinit(self.gpa);
         self.arena.deinit();
         for (&self.view_arenas) |*a| a.deinit();
     }
@@ -125,23 +114,6 @@ pub const Core = struct {
 
     pub fn tick(self: *Core, now_ms: i64) void {
         self.begin();
-        if (now_ms - self.last_ping >= ping_every_ms) {
-            self.last_ping = now_ms;
-            var it = self.conns.iterator();
-            while (it.next()) |e| self.push(.{ .ws_ping = e.key_ptr.* });
-        }
-        var stale: std.ArrayList(ConnId) = .empty;
-        defer stale.deinit(self.gpa);
-        var it = self.conns.iterator();
-        while (it.next()) |e| {
-            if (now_ms - e.value_ptr.* > silent_ms) stale.append(self.gpa, e.key_ptr.*) catch return;
-        }
-        for (stale.items) |id| {
-            log.info("mcp conn {d} silent, closing", .{id});
-            _ = self.conns.remove(id);
-            self.push(.{ .ws_close = id });
-        }
-        if (stale.items.len > 0) self.publish() catch {};
         if (self.quit_at) |q| if (now_ms >= q) {
             log.warn("quit: flush did not finish in time", .{});
             self.quit_at = null;
@@ -208,62 +180,87 @@ pub const Core = struct {
         const a = self.view_arenas[self.vi].allocator();
         const rows = try self.store.list(a);
         const active = self.docs.get(self.active) orelse Doc{ .path = null, .row = null };
-        const vm = try view.build(a, rows, active, self.err, self.canvas_ready, self.conns.count(), std.Io.Clock.real.now(store_mod.io()).toSeconds());
+        const vm = try view.build(a, rows, active, self.err, self.canvas_ready, std.Io.Clock.real.now(store_mod.io()).toSeconds());
         try self.effects.append(self.gpa, .{ .view = vm });
     }
 
     fn freePending(self: *Core, p: Pending) void {
-        if (p.origin == .mcp) self.gpa.free(p.origin.mcp.ws_id);
+        if (p.origin == .mcp) {
+            const slot = p.origin.mcp;
+            if (!slot.done.isSet()) {
+                slot.value = .{ .err = "shut down" };
+                slot.done.set();
+            }
+        }
         if (p.params) |x| self.gpa.free(x);
         if (p.result) |x| self.gpa.free(x);
     }
 
-    fn sendFrame(self: *Core, conn: ConnId, frame: []u8) void {
-        if (!self.conns.contains(conn)) return self.gpa.free(frame);
-        self.push(.{ .ws_send = .{ .conn = conn, .frame = frame } });
+    fn finish(self: *Core, slot: *Slot(McpOutcome), outcome: McpOutcome) void {
+        if (slot.done.isSet()) {
+            if (outcome == .ok) self.gpa.free(outcome.ok);
+            return;
+        }
+        slot.value = outcome;
+        slot.done.set();
     }
 
     /// Deliver a finished (or failed) pending call to whoever asked. Consumes `p`.
     fn route(self: *Core, p: Pending, err: ?[]const u8) !void {
-        defer self.freePending(p);
-        switch (p.origin) {
+        var pending = p;
+        defer self.freePending(pending);
+        switch (pending.origin) {
             .quit => {
                 if (err) |e| log.warn("quit: flush failed: {s}", .{e}) else log.info("quit: flushed", .{});
                 self.push(.exit);
             },
             .user => if (err) |m| try self.setErr(null, m),
-            .mcp => |m| {
-                if (err) |e| log.warn("mcp conn {d} {s}: {s}", .{ m.conn, @tagName(m.method), e }) else log.info("mcp conn {d} {s}: ok", .{ m.conn, @tagName(m.method) });
-                if (!self.conns.contains(m.conn)) return;
-                const frame = blk: {
-                    if (err) |e| break :blk try protocol.mcpErr(self.gpa, m.ws_id, e);
-                    switch (m.method) {
-                        .apply_patch => break :blk try protocol.mcpOk(self.gpa, m.ws_id, "{}"),
-                        .get_scene, .screenshot => {
-                            const r = p.result orelse break :blk try protocol.mcpErr(self.gpa, m.ws_id, "canvas returned no result");
-                            break :blk try protocol.mcpOk(self.gpa, m.ws_id, r);
-                        },
-                        .save => {
-                            const path = (self.docs.get(p.op.flush) orelse Doc{ .path = null, .row = null }).path orelse
-                                break :blk try protocol.mcpErr(self.gpa, m.ws_id, "no file path after save");
-                            const q = try protocol.quote(self.gpa, path);
-                            defer self.gpa.free(q);
-                            const body = try std.fmt.allocPrint(self.gpa, "{{\"path\":{s}}}", .{q});
-                            defer self.gpa.free(body);
-                            break :blk try protocol.mcpOk(self.gpa, m.ws_id, body);
-                        },
-                    }
-                };
-                self.sendFrame(m.conn, frame);
+            .mcp => |slot| {
+                const outcome = self.mcpOutcome(&pending, err);
+                switch (outcome) {
+                    .err => |e| log.warn("mcp {s}: {s}", .{ @tagName(pending.op), e }),
+                    .ok => log.info("mcp {s}: ok", .{@tagName(pending.op)}),
+                }
+                self.finish(slot, outcome);
             },
         }
     }
 
-    fn rejectMcp(self: *Core, conn: ConnId, call: McpCall, msg: []const u8) !void {
-        defer self.gpa.free(call.ws_id);
-        defer self.gpa.free(call.params);
-        log.warn("mcp conn {d} {s} rejected: {s}", .{ conn, @tagName(call.method), msg });
-        self.sendFrame(conn, try protocol.mcpErr(self.gpa, call.ws_id, msg));
+    fn mcpOutcome(self: *Core, p: *Pending, err: ?[]const u8) McpOutcome {
+        if (err) |e| return .{ .err = e };
+        switch (p.op) {
+            .apply => return self.takeJson(p),
+            .get_scene, .screenshot => {
+                const r = p.result orelse return .{ .err = "canvas returned no result" };
+                p.result = null;
+                return .{ .ok = r };
+            },
+            .flush => return self.saveJson(p.op.flush),
+            else => return .{ .err = "bad op" },
+        }
+    }
+
+    fn takeJson(self: *Core, p: *Pending) McpOutcome {
+        if (p.result) |r| {
+            p.result = null;
+            return .{ .ok = r };
+        }
+        const empty = self.gpa.dupe(u8, "{}") catch return .{ .err = "out of memory" };
+        return .{ .ok = empty };
+    }
+
+    fn saveJson(self: *Core, id: DocId) McpOutcome {
+        const path = (self.docs.get(id) orelse Doc{ .path = null, .row = null }).path orelse return .{ .err = "no file path after save" };
+        const q = protocol.quote(self.gpa, path) catch return .{ .err = "out of memory" };
+        defer self.gpa.free(q);
+        const body = std.fmt.allocPrint(self.gpa, "{{\"path\":{s}}}", .{q}) catch return .{ .err = "out of memory" };
+        return .{ .ok = body };
+    }
+
+    fn failMcp(self: *Core, params: []u8, slot: *Slot(McpOutcome), msg: []const u8) void {
+        self.gpa.free(params);
+        log.warn("mcp rejected: {s}", .{msg});
+        self.finish(slot, .{ .err = msg });
     }
 
     fn handleInner(self: *Core, ev: Event) !void {
@@ -363,32 +360,18 @@ pub const Core = struct {
                 }
                 r.out.done.set();
             },
-            .mcp_open => |id| {
-                log.info("mcp conn {d} open", .{id});
-                try self.conns.put(self.gpa, id, nowMs());
-                try self.publish();
-            },
-            .mcp_pong => |id| if (self.conns.getPtr(id)) |t| {
-                t.* = nowMs(); // a pong after close must not resurrect the conn
-            },
-            .mcp_closed => |id| if (self.conns.remove(id)) {
-                log.info("mcp conn {d} closed", .{id});
-                try self.publish();
-            },
             .mcp_call => |m| {
-                const call = m.call;
-                if (!self.canvas_ready) return self.rejectMcp(m.conn, call, "canvas not ready");
-                const op: CanvasOp = switch (call.method) {
+                if (!self.canvas_ready) return self.failMcp(m.params, m.out, "canvas not ready");
+                const op: CanvasOp = switch (m.method) {
                     .apply_patch => .apply,
                     .get_scene => .get_scene,
                     .screenshot => .screenshot,
                     .save => .{ .flush = self.active },
                 };
-                const origin = Origin{ .mcp = .{ .conn = m.conn, .ws_id = @constCast(call.ws_id), .method = call.method } };
-                const rid = self.submit(op, origin, @constCast(call.params)) catch |e| {
-                    return self.rejectMcp(m.conn, call, if (e == error.Busy) "busy" else "out of memory");
+                const rid = self.submit(op, .{ .mcp = m.out }, m.params) catch |e| {
+                    return self.failMcp(m.params, m.out, if (e == error.Busy) "busy" else "out of memory");
                 };
-                log.debug("mcp conn {d} {s} -> canvas #{d}", .{ m.conn, @tagName(call.method), rid });
+                log.debug("mcp {s} -> canvas #{d}", .{ @tagName(m.method), rid });
             },
         }
     }
@@ -464,6 +447,7 @@ const Fixture = struct {
     tmp: std.testing.TmpDir,
     store: Store,
     core: Core,
+    dropped: bool = false,
 
     fn init(f: *Fixture) !void {
         const gpa = std.testing.allocator;
@@ -475,7 +459,7 @@ const Fixture = struct {
         f.core = try Core.init(gpa, &f.store);
     }
     fn deinit(f: *Fixture) void {
-        f.core.deinit();
+        if (!f.dropped) f.core.deinit();
         f.store.close();
         f.tmp.cleanup();
     }
@@ -486,14 +470,10 @@ const Fixture = struct {
     }
 };
 
-/// Test consumer: takes the batch, frees every ws_send frame except the last, which it returns (caller frees).
-fn lastFrame(c: *Core) ?[]u8 {
-    var last: ?[]u8 = null;
-    for (c.takeEffects()) |e| if (e == .ws_send) {
-        if (last) |l| std.testing.allocator.free(l);
-        last = e.ws_send.frame;
-    };
-    return last;
+fn mcpCall(gpa: Allocator, c: *Core, json: []const u8, slot: *Slot(McpOutcome)) !void {
+    const call = try protocol.parseMcpCall(gpa, json);
+    gpa.free(call.ws_id);
+    c.handle(.{ .mcp_call = .{ .method = call.method, .params = call.params, .out = slot } });
 }
 
 test "core: ready -> new_file -> write -> sidebar row; failed load keeps active" {
@@ -556,19 +536,16 @@ test "core: ready -> new_file -> write -> sidebar row; failed load keeps active"
     try std.testing.expectEqual(before, c.active);
 }
 
-test "core: mcp get_scene routes result; rejects before ready; save returns path; closed conn drops replies" {
+test "core: mcp slot completes on not-ready, result, warnings, save, and busy" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const c = &f.core;
     const gpa = std.testing.allocator;
 
-    c.handle(.{ .mcp_open = 1 });
-    const early = try protocol.parseMcpCall(gpa, "{\"id\":\"a\",\"method\":\"canvas.getScene\"}");
-    c.handle(.{ .mcp_call = .{ .conn = 1, .call = early } });
-    const rej = lastFrame(c).?;
-    defer gpa.free(rej);
-    try std.testing.expect(std.mem.indexOf(u8, rej, "canvas not ready") != null);
+    var early = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"a\",\"method\":\"canvas.getScene\"}", &early);
+    try std.testing.expectEqualStrings("canvas not ready", early.value.err);
 
     c.handle(.canvas_ready);
     var reqs0 = try f.canvasReqs();
@@ -576,8 +553,8 @@ test "core: mcp get_scene routes result; rejects before ready; save returns path
     reqs0.deinit(gpa);
     _ = c.takeEffects();
 
-    const call = try protocol.parseMcpCall(gpa, "{\"id\":\"b\",\"method\":\"canvas.getScene\"}");
-    c.handle(.{ .mcp_call = .{ .conn = 1, .call = call } });
+    var got = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"b\",\"method\":\"canvas.getScene\"}", &got);
     var reqs = try f.canvasReqs();
     defer reqs.deinit(gpa);
     const rid = reqs.items[0].request_id;
@@ -586,63 +563,60 @@ test "core: mcp get_scene routes result; rejects before ready; save returns path
     c.handle(.{ .rpc_result = .{ .req = rid, .bytes = try gpa.dupe(u8, "{\"elements\":[]}"), .out = &s } });
     try std.testing.expect(s.value);
     c.handle(.{ .canvas_reply = .{ .request_id = rid, .err = null } });
-    const got = lastFrame(c).?;
-    defer gpa.free(got);
-    try std.testing.expectEqualStrings("{\"id\":\"b\",\"result\":{\"elements\":[]}}", got);
+    try std.testing.expectEqualStrings("{\"elements\":[]}", got.value.ok);
+    gpa.free(got.value.ok);
 
-    // save: flush(active) then reply carries the path once the doc has been written
-    const sv = try protocol.parseMcpCall(gpa, "{\"id\":\"c\",\"method\":\"file.save\"}");
-    c.handle(.{ .mcp_call = .{ .conn = 1, .call = sv } });
+    var warned = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"w\",\"method\":\"canvas.applyPatch\",\"params\":{}}", &warned);
+    var rw = try f.canvasReqs();
+    defer rw.deinit(gpa);
+    try std.testing.expect(rw.items[0].op == .apply);
+    var sw = Slot(bool){};
+    c.handle(.{ .rpc_result = .{ .req = rw.items[0].request_id, .bytes = try gpa.dupe(u8, "{\"warnings\":[\"w\"]}"), .out = &sw } });
+    c.handle(.{ .canvas_reply = .{ .request_id = rw.items[0].request_id, .err = null } });
+    try std.testing.expectEqualStrings("{\"warnings\":[\"w\"]}", warned.value.ok);
+    gpa.free(warned.value.ok);
+
+    var saved = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"c\",\"method\":\"file.save\"}", &saved);
     var r3 = try f.canvasReqs();
     defer r3.deinit(gpa);
     try std.testing.expectEqual(c.active, r3.items[0].op.flush);
     var w = Slot(WriteOutcome){};
     c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = @constCast("{}"), .count = 0, .out = &w } });
     c.handle(.{ .canvas_reply = .{ .request_id = r3.items[0].request_id, .err = null } });
-    const saved = lastFrame(c).?;
-    defer gpa.free(saved);
-    try std.testing.expect(std.mem.indexOf(u8, saved, "Untitled-1.excalidraw") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved.value.ok, "Untitled-1.excalidraw") != null);
+    gpa.free(saved.value.ok);
 
-    // closed conn: the in-flight call completes on the canvas side, but no frame is sent and nothing leaks
-    const c2 = try protocol.parseMcpCall(gpa, "{\"id\":\"d\",\"method\":\"canvas.applyPatch\",\"params\":{}}");
-    c.handle(.{ .mcp_call = .{ .conn = 1, .call = c2 } });
-    var r4 = try f.canvasReqs();
-    defer r4.deinit(gpa);
-    try std.testing.expect(r4.items[0].op == .apply);
-    c.handle(.{ .mcp_closed = 1 });
-    c.handle(.{ .canvas_reply = .{ .request_id = r4.items[0].request_id, .err = null } });
-    try std.testing.expect(lastFrame(c) == null);
-    // a late pong must not resurrect the closed conn
-    c.handle(.{ .mcp_pong = 1 });
-    try std.testing.expect(!c.conns.contains(1));
-    // and a new call on the dead conn is accepted by core but its reply is still dropped
-    const c3 = try protocol.parseMcpCall(gpa, "{\"id\":\"e\",\"method\":\"canvas.getScene\"}");
-    c.handle(.{ .mcp_call = .{ .conn = 1, .call = c3 } });
-    var r5 = try f.canvasReqs();
-    defer r5.deinit(gpa);
-    c.handle(.{ .canvas_reply = .{ .request_id = r5.items[0].request_id, .err = "boom" } });
-    try std.testing.expect(lastFrame(c) == null);
+    var slots: [64]Slot(McpOutcome) = undefined;
+    for (&slots) |*slot| {
+        slot.* = .{};
+        try mcpCall(gpa, c, "{\"id\":\"z\",\"method\":\"canvas.getScene\"}", slot);
+        try std.testing.expect(!slot.done.isSet());
+    }
+    var busy = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"z\",\"method\":\"canvas.getScene\"}", &busy);
+    try std.testing.expectEqualStrings("busy", busy.value.err);
 }
 
-test "core: pending mcp call is freed when the canvas reloads or core is torn down" {
+test "core: pending mcp call completes on reload and on deinit" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const c = &f.core;
     const gpa = std.testing.allocator;
-    c.handle(.{ .mcp_open = 2 });
     c.handle(.canvas_ready);
     _ = c.takeEffects();
-    const call = try protocol.parseMcpCall(gpa, "{\"id\":\"p\",\"method\":\"canvas.screenshot\"}");
-    c.handle(.{ .mcp_call = .{ .conn = 2, .call = call } });
+    var shot = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"p\",\"method\":\"canvas.screenshot\"}", &shot);
     _ = c.takeEffects();
-    c.handle(.canvas_ready); // reload: the in-flight call gets an error frame
-    const fr = lastFrame(c).?;
-    defer gpa.free(fr);
-    try std.testing.expect(std.mem.indexOf(u8, fr, "canvas reloaded") != null);
-    // leave one pending call and an un-taken frame for deinit to free
-    const call2 = try protocol.parseMcpCall(gpa, "{\"id\":\"q\",\"method\":\"canvas.getScene\"}");
-    c.handle(.{ .mcp_call = .{ .conn = 2, .call = call2 } });
+    c.handle(.canvas_ready);
+    try std.testing.expectEqualStrings("canvas reloaded", shot.value.err);
+    var left = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"q\",\"method\":\"canvas.getScene\"}", &left);
+    c.deinit();
+    f.dropped = true;
+    try std.testing.expectEqualStrings("shut down", left.value.err);
 }
 
 test "mailbox: post/wait order, timeout" {
@@ -655,26 +629,11 @@ test "mailbox: post/wait order, timeout" {
     try std.testing.expect(mb.wait(1).? == .quit);
 }
 
-test "core: tick pings, closes silent conns, quit deadline" {
+test "core: tick fires the quit deadline" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
     const c = &f.core;
-    c.handle(.{ .mcp_open = 7 });
-    const t0 = Core.nowMs();
-    c.tick(t0 + 6_000);
-    var pinged = false;
-    for (c.takeEffects()) |e| if (e == .ws_ping) {
-        pinged = true;
-    };
-    try std.testing.expect(pinged);
-    c.tick(t0 + 20_000);
-    var closed = false;
-    for (c.takeEffects()) |e| if (e == .ws_close) {
-        closed = true;
-    };
-    try std.testing.expect(closed);
-
     c.handle(.quit); // canvas not ready is fine: flush is still submitted
     _ = c.takeEffects();
     c.tick(Core.nowMs() + 3_000);
@@ -683,29 +642,4 @@ test "core: tick pings, closes silent conns, quit deadline" {
         exited = true;
     };
     try std.testing.expect(exited);
-}
-
-fn lastAgents(c: *Core) ?u32 {
-    var n: ?u32 = null;
-    for (c.takeEffects()) |e| if (e == .view) {
-        n = e.view.agents;
-    };
-    return n;
-}
-
-test "core: view carries the live agent count on open, close and silent drop" {
-    var f: Fixture = undefined;
-    try f.init();
-    defer f.deinit();
-    const c = &f.core;
-    c.handle(.{ .mcp_open = 1 });
-    try std.testing.expectEqual(@as(?u32, 1), lastAgents(c));
-    c.handle(.{ .mcp_open = 2 });
-    try std.testing.expectEqual(@as(?u32, 2), lastAgents(c));
-    c.handle(.{ .mcp_closed = 1 });
-    try std.testing.expectEqual(@as(?u32, 1), lastAgents(c));
-    c.handle(.{ .mcp_closed = 1 }); // already gone: no re-render
-    try std.testing.expectEqual(@as(?u32, null), lastAgents(c));
-    c.tick(Core.nowMs() + 20_000); // conn 2 went silent
-    try std.testing.expectEqual(@as(?u32, 0), lastAgents(c));
 }

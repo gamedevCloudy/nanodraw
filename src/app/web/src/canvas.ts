@@ -147,6 +147,7 @@ async function run({ request_id: rid, op }: CanvasRequest) {
       api.updateScene({ elements, captureUpdate: CaptureUpdateAction.IMMEDIATELY });
       if (warnings.length) console.warn("apply warnings", warnings);
       agentEdits++; subs.forEach((f) => f());
+      await putRpc(rid, JSON.stringify(warnings.length ? { warnings } : {}));
     } else if ("get_scene" in op) {
       await putRpc(rid, serializeAsJSON(api.getSceneElements(), api.getAppState(), api.getFiles(), "local"));
     } else if ("screenshot" in op) {

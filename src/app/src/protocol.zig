@@ -1,4 +1,4 @@
-//! The only wire contract: bridge types (NanoUI generator input), WS envelope parse/format.
+//! The only wire contract: bridge types (NanoUI generator input) and the POST /mcp envelope.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
@@ -16,7 +16,7 @@ pub const CanvasRequest = struct { request_id: RequestId, op: CanvasOp }; // Zig
 pub const CanvasReply = struct { request_id: RequestId, err: ?[]const u8 }; // ok <=> err == null
 
 pub const McpMethod = enum { apply_patch, get_scene, screenshot, save };
-pub const McpCall = struct { ws_id: []const u8, method: McpMethod, params: []const u8 }; // params = raw JSON; both gpa-owned
+pub const McpCall = struct { ws_id: []u8, method: McpMethod, params: []u8 }; // both gpa-owned; params is raw JSON
 
 const method_names = [_]struct { []const u8, McpMethod }{
     .{ "canvas.applyPatch", .apply_patch },
@@ -48,27 +48,10 @@ pub fn parseMcpCall(gpa: Allocator, frame: []const u8) error{ BadEnvelope, OutOf
     return .{ .ws_id = ws_id, .method = method, .params = try list.toOwnedSlice(gpa) };
 }
 
-/// {"id":…,"result":<raw>}
-pub fn mcpOk(gpa: Allocator, ws_id: []const u8, raw_result: []const u8) ![]u8 {
+pub fn jsonBytes(gpa: Allocator, v: std.json.Value) ![]u8 {
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
-    try list.appendSlice(gpa, "{\"id\":");
-    try appendQuoted(&list, gpa, ws_id);
-    try list.appendSlice(gpa, ",\"result\":");
-    try list.appendSlice(gpa, raw_result);
-    try list.append(gpa, '}');
-    return list.toOwnedSlice(gpa);
-}
-
-/// {"id":…,"error":"…"}
-pub fn mcpErr(gpa: Allocator, ws_id: []const u8, msg: []const u8) ![]u8 {
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(gpa);
-    try list.appendSlice(gpa, "{\"id\":");
-    try appendQuoted(&list, gpa, ws_id);
-    try list.appendSlice(gpa, ",\"error\":");
-    try appendQuoted(&list, gpa, msg);
-    try list.append(gpa, '}');
+    try writeValue(&list, gpa, v);
     return list.toOwnedSlice(gpa);
 }
 
@@ -150,17 +133,12 @@ test "parseMcpCall round trip" {
     try std.testing.expectEqualStrings("rectangle", el.get("type").?.string);
     try std.testing.expectEqualStrings("a\"b", el.get("t").?.string);
 
-    const ok = try mcpOk(gpa, call.ws_id, call.params);
-    defer gpa.free(ok);
-    const okp = try std.json.parseFromSlice(std.json.Value, gpa, ok, .{});
-    defer okp.deinit();
-    try std.testing.expectEqualStrings("u-1", okp.value.object.get("id").?.string);
-
-    const er = try mcpErr(gpa, "x\"y", "bad\nthing");
-    defer gpa.free(er);
-    const erp = try std.json.parseFromSlice(std.json.Value, gpa, er, .{});
-    defer erp.deinit();
-    try std.testing.expectEqualStrings("bad\nthing", erp.value.object.get("error").?.string);
+    const q = try quote(gpa, "x\"y");
+    defer gpa.free(q);
+    try std.testing.expectEqualStrings("\"x\\\"y\"", q);
+    const n = try quote(gpa, "bad\nthing");
+    defer gpa.free(n);
+    try std.testing.expectEqualStrings("\"bad\\nthing\"", n);
 }
 
 test "parseMcpCall rejects bad envelopes and defaults params" {

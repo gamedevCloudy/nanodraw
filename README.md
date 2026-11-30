@@ -19,23 +19,23 @@ xattr -dr com.apple.quarantine /Applications/Nanodraw.app
 
 ## MCP
 
-The app ships the MCP sidecar as a standalone binary; no Node needed. Point your MCP client at it:
+Opening Nanodraw starts the MCP server on the same loopback port as the app (`127.0.0.1:7411`, or `EXCALIDRAW_WS_PORT`). Point a client at that URL:
 
 ```json
-{ "mcpServers": { "nanodraw": { "command": "/Applications/Nanodraw.app/Contents/MacOS/nanodraw-mcp" } } }
+{ "mcpServers": { "nanodraw": { "type": "http", "url": "http://127.0.0.1:7411/mcp" } } }
 ```
+
+A client that only speaks stdio can still spawn the bridge. It does not open a second window; it forwards to the running app:
 
 ```sh
-claude mcp add nanodraw -- /Applications/Nanodraw.app/Contents/MacOS/nanodraw-mcp
+claude mcp add nanodraw -- /Applications/Nanodraw.app/Contents/MacOS/Nanodraw --mcp
 ```
 
-Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot`, `save_scene`. Nanodraw must be running; the sidecar talks to it on `127.0.0.1:7411` (`EXCALIDRAW_WS_PORT`).
-
-From source: `cd src/app/mcp && npm ci && npm run build`, then use `node src/app/mcp/dist/index.js` as the command.
+From a dev build the bridge is `zig-out/bin/nanodraw --mcp`. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot` (SVG), `save_scene`. The app has to be open for a tool to draw. `tools/list` on the stdio bridge still answers when the app is closed.
 
 ## Develop
 
-Needs Zig 0.17, Node, and Bun (`bundle.sh` compiles the MCP sidecar with it). See `SRS.md` and `DESIGN.md`.
+Needs Zig 0.17 and Node (the webview bundle). See `SRS.md` and `DESIGN.md`.
 
 ```sh
 cd src/app && zig build test      # Zig tests
