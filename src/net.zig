@@ -120,7 +120,7 @@ pub const Net = struct {
                     .unknown => return respond(s, 404, "text/plain", "unknown doc"),
                     .blank => return respond(s, 200, "application/json", blank_scene),
                     .file => |p| {
-                        const bytes = store.Store.readScene(self.gpa, p) catch |e| {
+                        const bytes = store.Store.readDrawing(self.gpa, p) catch |e| {
                             log.warn("read {s}: {s}", .{ p, @errorName(e) });
                             return respond(s, 404, "text/plain", "unreadable");
                         };
@@ -193,7 +193,6 @@ pub const Net = struct {
             return respond(s, 400, "text/plain", @errorName(e));
         };
         self.gpa.free(body);
-        self.gpa.free(call.ws_id);
         var slot = core.Slot(core.McpOutcome){};
         self.mailbox.post(.{ .mcp_call = .{ .method = call.method, .params = call.params, .out = &slot } });
         slot.done.wait();

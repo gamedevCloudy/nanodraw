@@ -48,9 +48,10 @@ pub fn Slot(comptime T: type) type {
 }
 pub const DocSource = union(enum) { unknown, blank, file: Path };
 pub const WriteOutcome = union(enum) { ok, unknown_doc, failed: []const u8 };
+pub const OpenVia = enum { sidebar, picker, mcp };
 pub const Event = union(enum) {
     new_file,
-    open: Path,
+    open: struct { path: Path, via: OpenVia },
     save_as: Path,
     quit, // ui.zig
     canvas_ready,
@@ -236,7 +237,7 @@ pub const Core = struct {
                 return .{ .ok = r };
             },
             .flush => return self.saveJson(p.op.flush),
-            else => return .{ .err = "bad op" },
+            .load => |id| return self.saveJson(id),
         }
     }
 
@@ -273,15 +274,15 @@ pub const Core = struct {
                 _ = self.submit(.{ .load = id }, .user, null) catch |e| return self.submitFailed(e);
                 _ = self.submit(.{ .flush = id }, .user, null) catch |e| return self.submitFailed(e);
             },
-            .open => |p| {
+            .open => |o| {
                 if (!self.canvas_ready) return self.notReady();
                 const cur = self.docs.get(self.active).?;
-                if (cur.path != null and std.mem.eql(u8, cur.path.?, p)) { // re-click = touch only
-                    try self.store.touch(p, std.Io.Clock.real.now(store_mod.io()).toSeconds());
+                if (cur.path != null and std.mem.eql(u8, cur.path.?, o.path)) { // re-click = touch only
+                    try self.store.touch(o.path, std.Io.Clock.real.now(store_mod.io()).toSeconds());
                     return self.publish();
                 }
-                log.info("file open: {s}", .{p});
-                const path = try self.arena.allocator().dupe(u8, p);
+                log.info("file open ({s}): {s}", .{ @tagName(o.via), o.path });
+                const path = try self.arena.allocator().dupe(u8, o.path);
                 const id = try self.issue(.{ .path = path, .row = path });
                 _ = self.submit(.{ .load = id }, .user, null) catch |e| return self.submitFailed(e);
             },
@@ -302,6 +303,7 @@ pub const Core = struct {
             },
             .canvas_ready => {
                 log.info("canvas ready ({d} calls in flight)", .{self.pending.count()});
+                if (self.docs.get(self.active)) |d| if (d.path) |p| log.info("file open (startup): {s}", .{p});
                 for (self.pending.values()) |p| try self.route(p, "canvas reloaded");
                 self.pending.clearRetainingCapacity();
                 self.canvas_ready = true;
@@ -362,11 +364,13 @@ pub const Core = struct {
             },
             .mcp_call => |m| {
                 if (!self.canvas_ready) return self.failMcp(m.params, m.out, "canvas not ready");
+                if (m.method == .file_open or m.method == .file_create) return self.openFromMcp(m);
                 const op: CanvasOp = switch (m.method) {
                     .apply_patch => .apply,
                     .get_scene => .get_scene,
                     .screenshot => .screenshot,
                     .save => .{ .flush = self.active },
+                    .file_open, .file_create => unreachable,
                 };
                 const rid = self.submit(op, .{ .mcp = m.out }, m.params) catch |e| {
                     return self.failMcp(m.params, m.out, if (e == error.Busy) "busy" else "out of memory");
@@ -374,6 +378,49 @@ pub const Core = struct {
                 log.debug("mcp {s} -> canvas #{d}", .{ @tagName(m.method), rid });
             },
         }
+    }
+
+    fn openFromMcp(self: *Core, m: @FieldType(Event, "mcp_call")) void {
+        const create = m.method == .file_create;
+        const path = self.pathOf(m.params, create) catch |e| {
+            const msg: []const u8 = switch (e) {
+                error.NotAbsolute => "path must be absolute",
+                error.BadExt => if (create) "path must end in .excalidraw" else "path must be .excalidraw, .excalidraw.md, or .json",
+                error.BadPath => "path required",
+                error.OutOfMemory => "out of memory",
+            };
+            return self.failMcp(m.params, m.out, msg);
+        };
+        self.gpa.free(m.params);
+        if (create) store_mod.createNew(path) catch |e| {
+            const msg: []const u8 = if (e == error.PathAlreadyExists) "file exists" else "could not create file";
+            log.warn("mcp rejected: {s}", .{msg});
+            return self.finish(m.out, .{ .err = msg });
+        };
+        const id = self.issue(.{ .path = path, .row = path }) catch {
+            return self.finish(m.out, .{ .err = "out of memory" });
+        };
+        log.info("file open (mcp): {s}", .{path});
+        _ = self.submit(.{ .load = id }, .{ .mcp = m.out }, null) catch |e| {
+            return self.finish(m.out, .{ .err = if (e == error.Busy) "busy" else "out of memory" });
+        };
+    }
+
+    const PathErr = error{ BadPath, NotAbsolute, BadExt, OutOfMemory };
+
+    fn pathOf(self: *Core, params: []const u8, create: bool) PathErr![]u8 {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, params, .{}) catch return error.BadPath;
+        defer parsed.deinit();
+        if (parsed.value != .object) return error.BadPath;
+        const p = parsed.value.object.get("path") orelse return error.BadPath;
+        if (p != .string or p.string.len == 0 or std.mem.indexOfScalar(u8, p.string, 0) != null) return error.BadPath;
+        if (!std.fs.path.isAbsolute(p.string)) return error.NotAbsolute;
+        const ok = if (create)
+            std.mem.endsWith(u8, p.string, ".excalidraw")
+        else
+            std.mem.endsWith(u8, p.string, ".excalidraw.md") or std.mem.endsWith(u8, p.string, ".excalidraw") or std.mem.endsWith(u8, p.string, ".json");
+        if (!ok) return error.BadExt;
+        return self.arena.allocator().dupe(u8, p.string);
     }
 
     fn notReady(self: *Core) !void {
@@ -472,7 +519,6 @@ const Fixture = struct {
 
 fn mcpCall(gpa: Allocator, c: *Core, json: []const u8, slot: *Slot(McpOutcome)) !void {
     const call = try protocol.parseMcpCall(gpa, json);
-    gpa.free(call.ws_id);
     c.handle(.{ .mcp_call = .{ .method = call.method, .params = call.params, .out = slot } });
 }
 
@@ -524,7 +570,7 @@ test "core: ready -> new_file -> write -> sidebar row; failed load keeps active"
     try std.testing.expect(saw_row);
 
     // failed load: active unchanged, banner shown
-    c.handle(.{ .open = "/nope/x.excalidraw" });
+    c.handle(.{ .open = .{ .path = "/nope/x.excalidraw", .via = .sidebar } });
     var r2 = try f.canvasReqs();
     defer r2.deinit(std.testing.allocator);
     const before = c.active;
@@ -617,6 +663,88 @@ test "core: pending mcp call completes on reload and on deinit" {
     c.deinit();
     f.dropped = true;
     try std.testing.expectEqualStrings("shut down", left.value.err);
+}
+
+test "core: mcp open_file keeps elements and a bad file; create_file refuses an existing path" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    const gpa = std.testing.allocator;
+    c.handle(.canvas_ready);
+    var boot = try f.canvasReqs();
+    c.handle(.{ .canvas_reply = .{ .request_id = boot.items[0].request_id, .err = null } });
+    boot.deinit(gpa);
+    _ = c.takeEffects();
+    const before = c.active;
+
+    const missing = try std.fmt.allocPrint(gpa, "{{\"id\":\"m\",\"method\":\"file.open\",\"params\":{{\"path\":\"{s}/missing.excalidraw\"}}}}", .{c.store.app_data});
+    defer gpa.free(missing);
+    var bad = Slot(McpOutcome){};
+    try mcpCall(gpa, c, missing, &bad);
+    var bad_reqs = try f.canvasReqs();
+    defer bad_reqs.deinit(gpa);
+    try std.testing.expect(bad_reqs.items[0].op == .load);
+    c.handle(.{ .canvas_reply = .{ .request_id = bad_reqs.items[0].request_id, .err = "bad file" } });
+    try std.testing.expectEqual(before, c.active);
+    try std.testing.expectEqualStrings("bad file", bad.value.err);
+
+    const scene = "{\"elements\":[{\"id\":\"keep\",\"type\":\"rectangle\"}]}";
+    const drawing = try std.fmt.allocPrint(gpa, "{s}/keep.excalidraw", .{c.store.app_data});
+    defer gpa.free(drawing);
+    const file = try std.Io.Dir.createFileAbsolute(store_mod.io(), drawing, .{});
+    defer file.close(store_mod.io());
+    try file.writeStreamingAll(store_mod.io(), scene);
+
+    const open = try std.fmt.allocPrint(gpa, "{{\"id\":\"o\",\"method\":\"file.open\",\"params\":{{\"path\":\"{s}\"}}}}", .{drawing});
+    defer gpa.free(open);
+    var opened = Slot(McpOutcome){};
+    try mcpCall(gpa, c, open, &opened);
+    var open_reqs = try f.canvasReqs();
+    defer open_reqs.deinit(gpa);
+    const load_id = open_reqs.items[0].op.load;
+    var src = Slot(DocSource){};
+    c.handle(.{ .doc_read = .{ .doc = load_id, .out = &src } });
+    try std.testing.expect(src.value == .file);
+    const bytes = try Store.readScene(gpa, src.value.file);
+    defer gpa.free(bytes);
+    try std.testing.expect(std.mem.indexOf(u8, bytes, "\"id\":\"keep\"") != null);
+    c.handle(.{ .canvas_reply = .{ .request_id = open_reqs.items[0].request_id, .err = null } });
+    try std.testing.expectEqual(load_id, c.active);
+    try std.testing.expect(std.mem.indexOf(u8, opened.value.ok, "keep.excalidraw") != null);
+    gpa.free(opened.value.ok);
+
+    var got = Slot(McpOutcome){};
+    try mcpCall(gpa, c, "{\"id\":\"g\",\"method\":\"canvas.getScene\"}", &got);
+    var scene_reqs = try f.canvasReqs();
+    defer scene_reqs.deinit(gpa);
+    var put = Slot(bool){};
+    c.handle(.{ .rpc_result = .{ .req = scene_reqs.items[0].request_id, .bytes = try gpa.dupe(u8, scene), .out = &put } });
+    c.handle(.{ .canvas_reply = .{ .request_id = scene_reqs.items[0].request_id, .err = null } });
+    try std.testing.expect(std.mem.indexOf(u8, got.value.ok, "\"id\":\"keep\"") != null);
+    gpa.free(got.value.ok);
+
+    const created_path = try std.fmt.allocPrint(gpa, "{s}/fresh.excalidraw", .{c.store.app_data});
+    defer gpa.free(created_path);
+    const create = try std.fmt.allocPrint(gpa, "{{\"id\":\"c\",\"method\":\"file.create\",\"params\":{{\"path\":\"{s}\"}}}}", .{created_path});
+    defer gpa.free(create);
+    var made = Slot(McpOutcome){};
+    try mcpCall(gpa, c, create, &made);
+    var create_reqs = try f.canvasReqs();
+    defer create_reqs.deinit(gpa);
+    c.handle(.{ .canvas_reply = .{ .request_id = create_reqs.items[0].request_id, .err = null } });
+    try std.testing.expect(std.mem.indexOf(u8, made.value.ok, "fresh.excalidraw") != null);
+    gpa.free(made.value.ok);
+    const active_after = c.active;
+
+    var again = Slot(McpOutcome){};
+    try mcpCall(gpa, c, create, &again);
+    try std.testing.expect(again.done.isSet());
+    try std.testing.expectEqualStrings("file exists", again.value.err);
+    try std.testing.expectEqual(active_after, c.active);
+    const body = try Store.readScene(gpa, created_path);
+    defer gpa.free(body);
+    try std.testing.expectEqualStrings(store_mod.empty_scene, body);
 }
 
 test "mailbox: post/wait order, timeout" {

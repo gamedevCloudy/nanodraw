@@ -31,17 +31,17 @@ A client that only speaks stdio can still spawn the bridge. It does not open a s
 claude mcp add nanodraw -- /Applications/Nanodraw.app/Contents/MacOS/Nanodraw --mcp
 ```
 
-From a dev build the bridge is `zig-out/bin/nanodraw --mcp`. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot` (SVG), `save_scene`. The app has to be open for a tool to draw. `tools/list` on the stdio bridge still answers when the app is closed.
+From a dev build the bridge is `zig-out/bin/nanodraw --mcp`. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot` (WebP), `save_scene`, `open_file`, `create_file`. The app has to be open for a tool to draw. `tools/list` on the stdio bridge still answers when the app is closed.
 
 ## Develop
 
-Needs Zig 0.17 and Node (the webview bundle). See `SRS.md` and `DESIGN.md`.
+Needs Zig 0.17 and Bun (the webview bundle). See `SRS.md` and `DESIGN.md`.
 
 ```sh
-cd src/app && zig build test      # Zig tests
-cd src/app && zig build           # builds the web bundle and the app
-./src/app/scripts/bundle.sh       # zig-out/Nanodraw.app
-./src/app/scripts/package.sh      # zig-out/Nanodraw-macos-arm64.dmg
+zig build test                    # Zig tests
+zig build                         # builds the web bundle and the app
+./scripts/bundle.sh               # zig-out/Nanodraw.app
+./scripts/package.sh              # zig-out/Nanodraw-macos-arm64.dmg
 ```
 
 Drafts and history live in `~/Library/Application Support/nanodraw`.

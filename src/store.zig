@@ -89,7 +89,13 @@ pub const Store = struct {
     pub fn write(self: *Store, doc: Doc, bytes: []const u8, count: u32, now: i64) !Path {
         const dest = if (doc.path) |p| try self.gpa.dupe(u8, p) else try self.nextDraftPath();
         errdefer self.gpa.free(dest);
-        try writeAtomic(self.gpa, dest, bytes);
+        if (std.mem.endsWith(u8, dest, ".excalidraw.md")) {
+            const prev = readScene(self.gpa, dest) catch return error.BadMarkdown;
+            defer self.gpa.free(prev);
+            const merged = try mergeObsidian(self.gpa, prev, bytes);
+            defer self.gpa.free(merged);
+            try writeAtomic(self.gpa, dest, merged);
+        } else try writeAtomic(self.gpa, dest, bytes);
 
         try self.exec("BEGIN");
         errdefer self.exec("ROLLBACK") catch {};
@@ -155,6 +161,14 @@ pub const Store = struct {
 
     pub fn readScene(gpa: Allocator, path: Path) ![]u8 { // no db; called on the net thread
         return std.Io.Dir.cwd().readFileAlloc(io(), path, gpa, .limited(256 * 1024 * 1024));
+    }
+
+    /// `.excalidraw.md` is Markdown. The canvas receives the drawing JSON only.
+    pub fn readDrawing(gpa: Allocator, path: Path) ![]u8 {
+        const raw = try readScene(gpa, path);
+        if (!std.mem.endsWith(u8, path, ".excalidraw.md")) return raw;
+        defer gpa.free(raw);
+        return sceneFromMarkdown(gpa, raw);
     }
 
     /// 1 + max N over drafts/Untitled-N.excalidraw. Returned path is gpa-owned.
@@ -243,6 +257,121 @@ fn stepDone(st: *c.sqlite3_stmt) !void {
     if (c.sqlite3_step(st) != c.SQLITE_DONE) return error.Sqlite;
 }
 
+pub const empty_scene = "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"nanodraw\",\"elements\":[],\"appState\":{},\"files\":{}}";
+
+/// Creates `path` only when it does not exist. Does not replace an existing file.
+pub fn createNew(path: []const u8) !void {
+    if (!std.fs.path.isAbsolute(path)) return error.NotAbsolute;
+    const f = try std.Io.Dir.createFileAbsolute(io(), path, .{ .exclusive = true });
+    errdefer std.Io.Dir.deleteFileAbsolute(io(), path) catch {};
+    defer f.close(io());
+    try f.writeStreamingAll(io(), empty_scene);
+    try f.sync(io());
+}
+
+fn fence(md: []const u8, open: []const u8, close: []const u8) ?[]const u8 {
+    const at = std.mem.indexOf(u8, md, open) orelse return null;
+    const rest = md[at + open.len ..];
+    const end = std.mem.indexOf(u8, rest, close) orelse return null;
+    return rest[0..end];
+}
+
+fn inflateZlib(gpa: Allocator, data: []const u8) ![]u8 {
+    var in: std.Io.Reader = .fixed(data);
+    var dec: std.compress.flate.Decompress = .init(&in, .zlib, &.{});
+    return dec.reader.allocRemaining(gpa, .limited(32 * 1024 * 1024));
+}
+
+fn deflateZlib(gpa: Allocator, data: []const u8) ![]u8 {
+    var aw: std.Io.Writer.Allocating = .init(gpa);
+    errdefer aw.deinit();
+    var buf: [4096]u8 = undefined;
+    var raw = try std.compress.flate.Compress.Raw.init(&aw.writer, &buf, .zlib);
+    try raw.writer.writeAll(data);
+    try raw.finish();
+    return aw.toOwnedSlice();
+}
+
+fn decodeB64(gpa: Allocator, text: []const u8) ![]u8 {
+    var stripped: std.ArrayList(u8) = .empty;
+    defer stripped.deinit(gpa);
+    for (text) |ch| if (!std.ascii.isWhitespace(ch)) try stripped.append(gpa, ch);
+    const size = std.base64.standard.Decoder.calcSizeForSlice(stripped.items) catch return error.BadMarkdown;
+    const out = try gpa.alloc(u8, size);
+    errdefer gpa.free(out);
+    std.base64.standard.Decoder.decode(out, stripped.items) catch return error.BadMarkdown;
+    return out;
+}
+
+pub fn sceneFromMarkdown(gpa: Allocator, md: []const u8) ![]u8 {
+    if (fence(md, "```compressed-json\n", "\n```")) |body| {
+        const z = try decodeB64(gpa, body);
+        defer gpa.free(z);
+        return inflateZlib(gpa, z);
+    }
+    if (fence(md, "```json\n", "\n```")) |body| return gpa.dupe(u8, std.mem.trim(u8, body, " \t\r\n"));
+    return error.BadMarkdown;
+}
+
+fn textSection(gpa: Allocator, scene: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, scene, .{}) catch return error.BadMarkdown;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadMarkdown;
+    const elements = parsed.value.object.get("elements") orelse return error.BadMarkdown;
+    if (elements != .array) return error.BadMarkdown;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (elements.array.items) |el| {
+        if (el != .object) continue;
+        const kind = el.object.get("type") orelse continue;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "text")) continue;
+        const text = el.object.get("text") orelse continue;
+        const id = el.object.get("id") orelse continue;
+        if (text != .string or id != .string or id.string.len == 0) continue;
+        for (text.string) |ch| try out.append(gpa, if (ch == '\n' or ch == '\r') ' ' else ch);
+        try out.appendSlice(gpa, " ^");
+        try out.appendSlice(gpa, id.string);
+        try out.append(gpa, '\n');
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+/// Replaces the drawing block and the text-elements section. The rest of the Markdown stays.
+pub fn mergeObsidian(gpa: Allocator, md: []const u8, scene: []const u8) ![]u8 {
+    const texts = try textSection(gpa, scene);
+    defer gpa.free(texts);
+    const header = "# Text Elements\n";
+    const h = std.mem.indexOf(u8, md, header) orelse return error.BadMarkdown;
+    const text_from = h + header.len;
+    const pct = std.mem.indexOf(u8, md[text_from..], "%%") orelse return error.BadMarkdown;
+    const open_tag = if (std.mem.indexOf(u8, md, "```compressed-json\n") != null) "```compressed-json\n" else "```json\n";
+    const open_at = std.mem.indexOf(u8, md, open_tag) orelse return error.BadMarkdown;
+    const body_from = open_at + open_tag.len;
+    const body = fence(md, open_tag, "\n```") orelse return error.BadMarkdown;
+    const body_to = body_from + body.len;
+
+    var owned: ?[]u8 = null;
+    defer if (owned) |p| gpa.free(p);
+    const payload: []const u8 = if (std.mem.eql(u8, open_tag, "```json\n")) scene else blk: {
+        const z = try deflateZlib(gpa, scene);
+        defer gpa.free(z);
+        const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(z.len));
+        owned = b64;
+        _ = std.base64.standard.Encoder.encode(b64, z);
+        break :blk b64;
+    };
+    if (body_from < text_from + pct) return error.BadMarkdown;
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(gpa);
+    try out.appendSlice(gpa, md[0..text_from]);
+    try out.appendSlice(gpa, texts);
+    try out.appendSlice(gpa, md[text_from + pct .. body_from]);
+    try out.appendSlice(gpa, payload);
+    try out.appendSlice(gpa, md[body_to..]);
+    return out.toOwnedSlice(gpa);
+}
+
 /// tmp + fsync + rename: the file is old or new, never partial.
 fn writeAtomic(gpa: Allocator, dest: []const u8, bytes: []const u8) !void {
     const tmp = try std.fmt.allocPrint(gpa, "{s}.tmp", .{dest});
@@ -319,4 +448,70 @@ test "store: draft path monotonic, CRUD, repath, reconcile" {
     const next = try s.nextDraftPath();
     defer gpa.free(next);
     try std.testing.expect(std.mem.endsWith(u8, next, "Untitled-10.excalidraw"));
+
+    const fresh = try std.fmt.allocPrint(gpa, "{s}/new.excalidraw", .{root});
+    defer gpa.free(fresh);
+    try createNew(fresh);
+    const made = try Store.readScene(gpa, fresh);
+    defer gpa.free(made);
+    try std.testing.expectEqualStrings(empty_scene, made);
+    try std.testing.expectError(error.PathAlreadyExists, createNew(fresh));
+    const still = try Store.readScene(gpa, fresh);
+    defer gpa.free(still);
+    try std.testing.expectEqualStrings(empty_scene, still);
+}
+
+const obsidian_scene = "{\"type\":\"excalidraw\",\"version\":2,\"elements\":[{\"id\":\"keep\",\"type\":\"text\",\"text\":\"Hello\",\"x\":0,\"y\":0}],\"appState\":{},\"files\":{}}";
+
+test "obsidian markdown round trip keeps the text section and the drawing" {
+    const gpa = std.testing.allocator;
+    const z = try deflateZlib(gpa, obsidian_scene);
+    defer gpa.free(z);
+    const b64 = try gpa.alloc(u8, std.base64.standard.Encoder.calcSize(z.len));
+    defer gpa.free(b64);
+    _ = std.base64.standard.Encoder.encode(b64, z);
+    const md = try std.fmt.allocPrint(gpa,
+        \\---
+        \\excalidraw-plugin: parsed
+        \\---
+        \\# Text Elements
+        \\Hello ^keep
+        \\
+        \\%%
+        \\# Drawing
+        \\```compressed-json
+        \\{s}
+        \\```
+        \\%%
+    , .{b64});
+    defer gpa.free(md);
+
+    const scene = try sceneFromMarkdown(gpa, md);
+    defer gpa.free(scene);
+    try std.testing.expectEqualStrings(obsidian_scene, scene);
+
+    const next = "{\"type\":\"excalidraw\",\"version\":2,\"elements\":[{\"id\":\"keep\",\"type\":\"text\",\"text\":\"Hello!\",\"x\":1,\"y\":2}],\"appState\":{},\"files\":{}}";
+    const merged = try mergeObsidian(gpa, md, next);
+    defer gpa.free(merged);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "excalidraw-plugin: parsed") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "Hello! ^keep") != null);
+    try std.testing.expect(std.mem.indexOf(u8, merged, "Hello ^keep") == null);
+    const again = try sceneFromMarkdown(gpa, merged);
+    defer gpa.free(again);
+    try std.testing.expectEqualStrings(next, again);
+
+    const plain = try std.fmt.allocPrint(gpa,
+        \\# Text Elements
+        \\Hi ^a
+        \\
+        \\%%
+        \\```json
+        \\{{"elements":[]}}
+        \\```
+        \\%%
+    , .{});
+    defer gpa.free(plain);
+    const plain_scene = try sceneFromMarkdown(gpa, plain);
+    defer gpa.free(plain_scene);
+    try std.testing.expectEqualStrings("{\"elements\":[]}", plain_scene);
 }

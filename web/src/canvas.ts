@@ -1,4 +1,4 @@
-import { CaptureUpdateAction, exportToSvg, restore, serializeAsJSON } from "@excalidraw/excalidraw";
+import { CaptureUpdateAction, exportToBlob, restore, serializeAsJSON } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { bridge, type CanvasRequest } from "./generated/bridge";
 import { resolvePatch } from "./patch";
@@ -98,6 +98,33 @@ export async function copyLogs(): Promise<void> {
 
 const flushNow = () => { const s = takeSnapshot(); return s ? putDoc(s, true) : Promise.resolve(); };
 
+// Longest side of the bitmap stays inside 1920×1080. Scale is the canvas pixels per scene unit.
+function fit1080(width: number, height: number) {
+  const w = Math.max(width, 1);
+  const h = Math.max(height, 1);
+  const scale = Math.min(1920 / w, 1080 / h);
+  return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)), scale };
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let bin = "";
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) bin += String.fromCharCode(...bytes.subarray(i, i + step));
+  return btoa(bin);
+}
+
+async function sceneWebp(api: ExcalidrawImperativeAPI): Promise<string> {
+  const blob = await exportToBlob({
+    elements: api.getSceneElements(),
+    appState: { ...api.getAppState(), exportBackground: true },
+    files: api.getFiles(),
+    mimeType: "image/webp",
+    getDimensions: fit1080,
+  });
+  if (blob.type && blob.type !== "image/webp") throw new Error(`screenshot mime ${blob.type}`);
+  return bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
+}
+
 addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
@@ -151,8 +178,8 @@ async function run({ request_id: rid, op }: CanvasRequest) {
     } else if ("get_scene" in op) {
       await putRpc(rid, serializeAsJSON(api.getSceneElements(), api.getAppState(), api.getFiles(), "local"));
     } else if ("screenshot" in op) {
-      const svg = await exportToSvg({ elements: api.getSceneElements(), appState: api.getAppState(), files: api.getFiles() });
-      await putRpc(rid, JSON.stringify({ svg: svg.outerHTML }));
+      const webp = await sceneWebp(api);
+      await putRpc(rid, JSON.stringify({ webp }));
     }
   } catch (e) {
     err = (e instanceof Error ? e.message : String(e)).slice(0, 1024);

@@ -19,18 +19,18 @@ pub fn build(b: *std.Build) void {
     const optimize = b.standardOptimizeOption(.{});
 
     // web build -> assets module
-    const npm_ci = b.addSystemCommand(&.{ "npm", "ci" });
-    npm_ci.setCwd(b.path("web"));
-    npm_ci.has_side_effects = true;
-    const npm_build = b.addSystemCommand(&.{ "npm", "run", "build" });
-    npm_build.setCwd(b.path("web"));
-    npm_build.has_side_effects = true;
-    npm_build.step.dependOn(&npm_ci.step);
+    const bun_install = b.addSystemCommand(&.{ "bun", "install", "--frozen-lockfile" });
+    bun_install.setCwd(b.path("web"));
+    bun_install.has_side_effects = true;
+    const bun_build = b.addSystemCommand(&.{ "bun", "run", "build" });
+    bun_build.setCwd(b.path("web"));
+    bun_build.has_side_effects = true;
+    bun_build.step.dependOn(&bun_install.step);
     const gen = b.addSystemCommand(&.{ "sh", "-c", gen_script, "sh" });
     const gen_dir = gen.addOutputDirectoryArg("assets");
     gen.addDirectoryArg(b.path("web/dist"));
     gen.has_side_effects = true; // dist contents are not tracked as inputs
-    gen.step.dependOn(&npm_build.step);
+    gen.step.dependOn(&bun_build.step);
     const assets = b.createModule(.{ .root_source_file = gen_dir.path(b, "assets.zig") });
 
     const nanoui = b.dependency("nanoui", .{ .target = target, .optimize = optimize }).module("nanoui");
@@ -44,7 +44,7 @@ pub fn build(b: *std.Build) void {
     const exe = b.addExecutable(.{ .name = "nanodraw", .root_module = exe_mod });
     b.installArtifact(exe);
 
-    // tests: stub assets so `zig build test` needs no npm
+    // tests: stub assets so `zig build test` needs no bun
     const stub = b.addWriteFiles().add("assets.zig", "pub const File = struct { path: []const u8, data: []const u8 };\npub const files = [_]File{};\n");
     const stub_assets = b.createModule(.{ .root_source_file = stub });
     const test_step = b.step("test", "Run unit tests");

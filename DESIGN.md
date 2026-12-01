@@ -25,18 +25,13 @@ bridge.onCanvasRequest((req) => canvas.enqueue(req));             // every Zig�
 await putDoc(snapshot);                                           // auto-save, flush, Cmd+S, pre-swap: all one function
 bridge.canvasReply({ request_id, err: null });
 ```
-**MCP** (`src/mcp.zig`, `nanodraw --mcp`). Stdio JSON-RPC in the app binary. Each tool is one `POST /mcp`. A tool failure is `{ok:false,error}` text, never a JSON-RPC error.
-```ts
-tool("add_elements", AddElements, async ({ elements }) => { await link.call("canvas.applyPatch", { create: elements }); return { ok: true, added: elements.length }; });
-tool("get_scene", {}, async () => { const f = await link.call("canvas.getScene", {}); return { ok: true, elements: f.elements, appState: f.appState }; });
-tool("save_scene", {}, async () => ({ ok: true, ...(await link.call("file.save", {})) }));   // { path }
-```
+**MCP** (`src/mcp.zig`, `nanodraw --mcp`). Stdio JSON-RPC in the app binary. Each tool is one `POST /mcp`. A tool failure is `{ok:false,error}` text, never a JSON-RPC error. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot`, `save_scene`.
 
 ## Module map
 
 | Path | Owns |
 |---|---|
-| `build.zig` | Runs the web build, generates the `assets` module from `web/dist`, compiles the vendored `sqlite3.c`, and wires tests, including the shared WS fixture |
+| `build.zig` | Runs the web build, generates the `assets` module from `web/dist`, links system sqlite3, and wires the Zig tests |
 | `src/main.zig` | Boot: app-data paths, logging, `Store.open`, binding the listener (failure is fatal, which doubles as the single-instance lock), spawning the net and core threads, and `ui.run` |
 | `src/core.zig` | **The only mutator.** `Core` (docs, active doc, pending canvas calls, UI error), `Event`, `Effect`, `Mailbox`. Every transition lives here. An MCP call is a slot completed exactly once. |
 | `src/store.zig` | Disk and `history.db`: atomic scene write, `Untitled-N` allocation, history upsert and repath, migrations, draft reconcile. SQL stays private. |
@@ -76,12 +71,12 @@ pub const CanvasOp = union(enum) {  // ASSUMPTION: generator supports tagged uni
     flush: DocId,  // PUT live scene to /doc/<id> now (force); error if the canvas isn't showing <id>
     apply,         // GET /rpc/<rid> → patch JSON; resolvePatch; one updateScene
     get_scene,     // PUT /rpc/<rid> ← serializeAsJSON(...)        (always JSON)
-    screenshot,    // PUT /rpc/<rid> ← JSON.stringify({ svg })     (always JSON)
+    screenshot,    // PUT /rpc/<rid> ← JSON.stringify({ webp })    (base64, always JSON)
 };
 pub const CanvasReply = struct { request_id: RequestId, err: ?[]const u8 };        // ok ⇔ err == null
 // payload-less webview → Zig bridge calls: canvas.ready, canvas.saveAsRequested
-pub const McpMethod = enum { apply_patch, get_scene, screenshot, save };  // "canvas.applyPatch" "canvas.getScene" "canvas.screenshot" "file.save"
-pub const McpCall = struct { ws_id: []u8, method: McpMethod, params: []u8 };  // POST body; params = raw JSON
+pub const McpMethod = enum { apply_patch, get_scene, screenshot, save, file_open, file_create };  // canvas.applyPatch, canvas.getScene, canvas.screenshot, file.save, file.open, file.create
+pub const McpCall = struct { method: McpMethod, params: []u8 };  // POST body; params = raw JSON. `id` is required and discarded.
 pub fn parseMcpCall(gpa: Allocator, frame: []const u8) error{ BadEnvelope, OutOfMemory }!McpCall;
 
 // store.zig
@@ -171,9 +166,9 @@ export declare const bridge: { onCanvasRequest(cb: (r: CanvasRequest) => void): 
 // Data plane (same origin, header X-Nanodraw: 1):
 //  GET /doc/:id → 200 scene | 404        PUT /doc/:id (X-Element-Count) → 204 | 409 unknown doc | 500 msg
 //  GET /rpc/:rid → 200 patch | 404       PUT /rpc/:rid → 204 | 404
-// WS /mcp (§7.3 envelope): → {id, method, params}   ← {id, result} | {id, error}. Zig sends ping frames every 5s.
+// POST /mcp: → {id, method, params}   ← {id, result} | {id, error}. No WebSocket.
 //  canvas.applyPatch {create?,update?,delete?} → {} · canvas.getScene {} → .excalidraw JSON
-//  canvas.screenshot {} → {svg} · file.save {} → {path}
+//  canvas.screenshot {} → {webp} · file.save {} → {path} · file.open {path} → {path} · file.create {path} → {path}
 
 // web/src/canvas.ts
 type Snapshot = { readonly doc: number; readonly bytes: string; readonly count: number; readonly dirty: boolean };
@@ -189,10 +184,11 @@ export function resolvePatch(current: readonly ExcalidrawElement[], p: Patch): E
 MCP tool checks live in `mcp.zig`, before the POST. FR-M7: a bad tool call returns `{ok:false,error}` text with `isError: true`, never a JSON-RPC error.
 ```ts
 const Element = z.object({ type: z.string(), id: z.string().optional() }).passthrough();
-add_elements: { elements: z.array(Element).min(1) }                 → { ok: true, added: n }
-apply_scene:  { create: z.array(Element).optional(), update: z.array(Element.extend({ id: z.string() })).optional(),
-                delete: z.array(z.string()).optional() }           → { ok: true }
-get_scene: {} → { ok: true, elements, appState }   screenshot: {} → { ok: true, svg }   save_scene: {} → { ok: true, path }
+add_elements: { elements: ElementSkeleton[] }  // converter; frame children default or come from frameId
+apply_scene:  { create?: ElementSkeleton[], update?: { id, ...fields }[], delete?: string[] }
+                // update cannot change type. An id in two lists is rejected.
+get_scene: {} → { ok: true, elements, appState }   screenshot: {} → MCP image content (image/webp)   save_scene: {} → { ok: true, path }
+open_file: { path } → { ok: true, path }   create_file: { path } → { ok: true, path }  // create fails if the file exists
 any failure → { ok: false, error } with isError: true
 ```
 
@@ -215,7 +211,7 @@ Graft from candidate 2: a failed PUT leaves `lastSaved` unchanged, so the snapsh
 
 ### Q2: MCP request → bridge request → back
 
-v0.1 replaced the WebSocket sidecar with one binary. Launching the app serves MCP JSON-RPC on `POST /mcp` (a body with `jsonrpc`). `nanodraw --mcp` is the stdio bridge for clients that spawn a process; it POSTs the canvas envelope to the same route. There is no heartbeat and no "N agents connected" line. The five tools and their result shapes are unchanged. Mermaid and PNG screenshots are not in this release.
+v0.1 replaced the WebSocket sidecar with one binary. Launching the app serves MCP JSON-RPC on `POST /mcp` (a body with `jsonrpc`). `nanodraw --mcp` is the stdio bridge for clients that spawn a process; it POSTs the canvas envelope to the same route. There is no heartbeat and no "N agents connected" line. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot` (WebP of the scene), `save_scene`, `open_file`, `create_file`. Mermaid export is not in this release.
 
 ```
 --mcp    stdio JSON-RPC; tools/list and initialize need no app
@@ -229,7 +225,7 @@ core     !ready → slot "canvas not ready"; pending ≥ 64 → "busy"
 webview  run(req): GET /rpc (apply) · work · PUT /rpc (apply warnings, get_scene, screenshot) · canvasReply
 core     reply is consumed once. slot completes with the canvas JSON (apply included), 
          {"path":…} for save, or an error string. deinit completes a waiting slot with "shut down".
---mcp    shapes {ok:true, added|warnings|elements+appState|svg|path}. Transport failures:
+--mcp    shapes {ok:true, added|warnings|elements+appState|path}, or an image content block for screenshot. Transport failures:
          "app not connected", "timed out; the change may still apply, call get_scene", "app disconnected".
 ```
 
@@ -260,7 +256,7 @@ The rule for crashes is that the file is written first, then SQLite:
 - A failed write to a Save As target: `d.path = d.row` reverts, so auto-save keeps writing where the row points, and the error is shown on the row.
 
 ### Q4: `apply_scene` while the user draws
-The patch is resolved **in the webview against the live scene, inside one synchronous JS task**. No pointer event can run between the read and the `updateScene`. The sidecar and Zig never build an element array, so there is no read-modify-write over a stale `get_scene`.
+The patch is resolved **in the webview against the live scene, inside one synchronous JS task**. No pointer event can run between the read and the `updateScene`. Zig never builds an element array, so there is no read-modify-write over a stale `get_scene`.
 ```ts
 // run({apply}): const p = JSON.parse(await getRpc(rid));                       ← the only await, before the read
 //   const next = resolvePatch(api.getSceneElementsIncludingDeleted(), p);     ← same task from here
@@ -339,7 +335,6 @@ They split on who holds the scene. Candidate 1 leaves it in the webview. Candida
 - Does NanoUI offer main-thread dispatch from other threads, and a close veto for the quit flush? If not, is losing ≤700 ms of edits on Cmd+Q acceptable?
 - Does NanoUI's own asset handler (§11 "Zig's static asset handler") conflict with our listener, or should we keep our own std.http server as sketched?
 - Does WKWebView over `http://127.0.0.1` need `NSAllowsLocalNetworking` in Info.plist (ATS)?
-- Does the MCP TS SDK's own zod validation pre-empt the handler, so it returns a JSON-RPC error instead of `{ok:false}`? If so, should we use the low-level `Server.setRequestHandler(CallTool)`?
 - Which `@excalidraw/excalidraw` pin should we use? The answer decides `CaptureUpdateAction` vs `storeAction`, the default for `regenerateIds`, and whether `serializeAsJSON("local")` filters deleted files.
 - Should deleting a container also tombstone its bound text (`containerId`)? FR-M3 says only "expected final scene".
 - `std.http` WebSocket and `AtomicFile` APIs move between Zig releases. Can we pin the Zig version in M1?

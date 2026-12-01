@@ -15,14 +15,16 @@ pub const CanvasOp = union(enum) { // ASSUMPTION: generator supports tagged unio
 pub const CanvasRequest = struct { request_id: RequestId, op: CanvasOp }; // Zig -> webview
 pub const CanvasReply = struct { request_id: RequestId, err: ?[]const u8 }; // ok <=> err == null
 
-pub const McpMethod = enum { apply_patch, get_scene, screenshot, save };
-pub const McpCall = struct { ws_id: []u8, method: McpMethod, params: []u8 }; // both gpa-owned; params is raw JSON
+pub const McpMethod = enum { apply_patch, get_scene, screenshot, save, file_open, file_create };
+pub const McpCall = struct { method: McpMethod, params: []u8 }; // params is gpa-owned raw JSON
 
 const method_names = [_]struct { []const u8, McpMethod }{
     .{ "canvas.applyPatch", .apply_patch },
     .{ "canvas.getScene", .get_scene },
     .{ "canvas.screenshot", .screenshot },
     .{ "file.save", .save },
+    .{ "file.open", .file_open },
+    .{ "file.create", .file_create },
 };
 
 pub fn parseMcpCall(gpa: Allocator, frame: []const u8) error{ BadEnvelope, OutOfMemory }!McpCall {
@@ -40,12 +42,10 @@ pub fn parseMcpCall(gpa: Allocator, frame: []const u8) error{ BadEnvelope, OutOf
         if (std.mem.eql(u8, m[0], name.string)) break m[1];
     } else return error.BadEnvelope;
 
-    const ws_id = try gpa.dupe(u8, id.string);
-    errdefer gpa.free(ws_id);
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
     if (obj.get("params")) |p| try writeValue(&list, gpa, p) else try list.appendSlice(gpa, "{}");
-    return .{ .ws_id = ws_id, .method = method, .params = try list.toOwnedSlice(gpa) };
+    return .{ .method = method, .params = try list.toOwnedSlice(gpa) };
 }
 
 pub fn jsonBytes(gpa: Allocator, v: std.json.Value) ![]u8 {
@@ -122,9 +122,7 @@ fn writeValue(list: *std.ArrayList(u8), gpa: Allocator, v: std.json.Value) Alloc
 test "parseMcpCall round trip" {
     const gpa = std.testing.allocator;
     const call = try parseMcpCall(gpa, "{\"id\":\"u-1\",\"method\":\"canvas.applyPatch\",\"params\":{\"create\":[{\"type\":\"rectangle\",\"x\":1.5,\"t\":\"a\\\"b\"}],\"delete\":[]}}");
-    defer gpa.free(call.ws_id);
     defer gpa.free(call.params);
-    try std.testing.expectEqualStrings("u-1", call.ws_id);
     try std.testing.expectEqual(McpMethod.apply_patch, call.method);
     // re-parse the emitted params: must be valid JSON with the same content
     const re = try std.json.parseFromSlice(std.json.Value, gpa, call.params, .{});
@@ -147,7 +145,6 @@ test "parseMcpCall rejects bad envelopes and defaults params" {
     try std.testing.expectError(error.BadEnvelope, parseMcpCall(gpa, "{\"id\":\"1\",\"method\":\"nope\"}"));
     try std.testing.expectError(error.BadEnvelope, parseMcpCall(gpa, "{\"id\":1,\"method\":\"file.save\"}"));
     const c = try parseMcpCall(gpa, "{\"id\":\"1\",\"method\":\"file.save\"}");
-    defer gpa.free(c.ws_id);
     defer gpa.free(c.params);
     try std.testing.expectEqualStrings("{}", c.params);
 }

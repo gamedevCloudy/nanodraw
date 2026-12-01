@@ -48,11 +48,11 @@ const Bridge = struct {
     pub fn openFile(_: *Bridge) void {
         const paths = nanoui.dialog.open(gpa, .{ .extensions = &.{ "excalidraw", "json" } }) catch return orelse return;
         defer gpa.free(paths);
-        if (paths.len > 0) mailbox.post(.{ .open = paths[0] }); // paths[0] now belongs to the mailbox
+        if (paths.len > 0) mailbox.post(.{ .open = .{ .path = paths[0], .via = .picker } }); // path now belongs to the mailbox
     }
 
     pub fn openPath(_: *Bridge, path: []const u8) void {
-        mailbox.post(.{ .open = gpa.dupe(u8, path) catch return });
+        mailbox.post(.{ .open = .{ .path = gpa.dupe(u8, path) catch return, .via = .sidebar } });
     }
 
     /// "Copy logs" fallback when WebKit refuses the page's clipboard write: the bridge only rings, the bytes stay native.

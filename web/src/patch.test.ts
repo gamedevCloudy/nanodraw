@@ -37,6 +37,21 @@ describe("resolvePatch", () => {
     const r = resolvePatch([el("a", { isDeleted: true })], { delete: ["a", "zz"] });
     expect(r.warnings).toHaveLength(2);
   });
+  it("defaults omitted frame children and derives them from frameId", () => {
+    const lone = resolvePatch([], { create: [{ id: "f", type: "frame" } as any] });
+    expect((lone.elements[0] as any).children).toEqual([]);
+    const nested = resolvePatch([], {
+      create: [
+        { id: "f", type: "frame" } as any,
+        { id: "c", type: "rectangle", frameId: "f" } as any,
+      ],
+    });
+    expect((nested.elements.find((e) => e.id === "f") as any).children).toEqual(["c"]);
+  });
+  it("rejects a frame whose children is not a list", () => {
+    expect(() => resolvePatch([], { create: [{ id: "f", type: "frame", children: "x" } as any] })).toThrow(/frame children/);
+    expect(() => resolvePatch([], { create: [{ id: "f", type: "frame", children: "x" } as any] })).toThrow(PatchError);
+  });
   it("create upserts an existing id with a warning and bumped version", () => {
     const r = resolvePatch([el("a")], { create: [{ id: "a", type: "ellipse" } as any] });
     expect(r.elements).toHaveLength(1);

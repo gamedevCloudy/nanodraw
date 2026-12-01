@@ -1,4 +1,4 @@
-//! stdio MCP server (`nanodraw --mcp`). JSON-RPC and the five tool results live here.
+//! stdio MCP server (`nanodraw --mcp`). JSON-RPC and the tool results live here.
 //! One POST /mcp per tools/call. This process never opens a window, binds the app port, or touches app.log.
 const std = @import("std");
 const protocol = @import("protocol.zig");
@@ -9,13 +9,15 @@ const call_timeout_ms: u32 = 15_000;
 const max_body = 256 * 1024 * 1024;
 
 const tools_json =
-    "[{\"name\":\"add_elements\",\"description\":\"Add Excalidraw elements to the canvas (element skeletons).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"elements\":{\"type\":\"array\",\"items\":{\"type\":\"object\"},\"minItems\":1}},\"required\":[\"elements\"]}}," ++
-    "{\"name\":\"apply_scene\",\"description\":\"Atomically create/update/delete elements by id.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"create\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"update\":{\"type\":\"array\",\"items\":{\"type\":\"object\"}},\"delete\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}," ++
+    "[{\"name\":\"add_elements\",\"description\":\"Append element skeletons. Each item needs type. A frame may omit children; they default to [] or to ids in this call whose frameId matches. create runs the Excalidraw converter, so a full element can be rewritten. Use open_file to load a file unchanged.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"elements\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"text\":{\"type\":\"string\"},\"frameId\":{\"type\":\"string\"},\"children\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}},\"required\":[\"elements\"]}}," ++
+    "{\"name\":\"apply_scene\",\"description\":\"One atomic patch. create runs the converter and follows the same skeleton rules as add_elements, including frame children. update patches fields of an existing id and cannot change type. delete takes ids. An id in more than one list is rejected.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"create\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"children\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}},\"update\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"required\":[\"id\"],\"properties\":{\"id\":{\"type\":\"string\"}}}},\"delete\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}," ++
     "{\"name\":\"get_scene\",\"description\":\"Return the current elements and appState.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
-    "{\"name\":\"screenshot\",\"description\":\"Return the canvas as SVG.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
-    "{\"name\":\"save_scene\",\"description\":\"Save the active file; returns its path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]";
+    "{\"name\":\"screenshot\",\"description\":\"Render the scene to a WebP image that fits within 1920x1080. No screen recording permission.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
+    "{\"name\":\"save_scene\",\"description\":\"Save the active file; returns its path.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}," ++
+    "{\"name\":\"open_file\",\"description\":\"Open an existing .excalidraw, .json, or .excalidraw.md file. Elements load unchanged. An Obsidian file is saved back as Markdown.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path.\"}},\"required\":[\"path\"]}}," ++
+    "{\"name\":\"create_file\",\"description\":\"Create an empty .excalidraw at an absolute path and open it. Fails if that file exists.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"Absolute path ending in .excalidraw.\"}},\"required\":[\"path\"]}}]";
 
-const Tool = enum { add_elements, apply_scene, get_scene, screenshot, save_scene };
+const Tool = enum { add_elements, apply_scene, get_scene, screenshot, save_scene, open_file, create_file };
 
 const PostError = error{ NotRunning, TimedOut, Disconnected, OutOfMemory, BadResponse };
 const Reply = union(enum) { ok: []u8, fail: []u8 };
@@ -98,16 +100,28 @@ fn onLine(gpa: Allocator, io: std.Io, port: u16, version: []const u8, timeout_ms
         return;
     }
     const text = try callTool(gpa, io, port, timeout_ms, obj.get("params"));
-    const body = try toolBody(gpa, text);
-    defer gpa.free(body);
-    try replyTool(gpa, out, id_json, body, std.mem.indexOf(u8, body, "\"ok\":false") != null);
+    switch (text) {
+        .image => |data| {
+            defer gpa.free(data);
+            try replyImage(gpa, out, id_json, data);
+        },
+        else => {
+            const body = try toolBody(gpa, text);
+            defer gpa.free(body);
+            try replyTool(gpa, out, id_json, body, std.mem.indexOf(u8, body, "\"ok\":false") != null);
+        },
+    }
 }
 
-const ToolText = union(enum) { static: []const u8, alloc: []u8 };
+const ToolText = union(enum) { static: []const u8, alloc: []u8, image: []u8 };
 
 fn toolBody(gpa: Allocator, text: ToolText) ![]u8 {
     switch (text) {
         .alloc => |s| return s,
+        .image => |s| {
+            gpa.free(s);
+            return error.BadResult;
+        },
         .static => |s| {
             const q = try protocol.quote(gpa, s);
             defer gpa.free(q);
@@ -121,10 +135,10 @@ fn callTool(gpa: Allocator, io: std.Io, port: u16, timeout_ms: u32, params: ?std
     const name_v = obj.get("name") orelse return .{ .static = "missing tool name" };
     if (name_v != .string) return .{ .static = "missing tool name" };
     const tool = toolOf(name_v.string) orelse return .{ .static = "unknown tool" };
-    if (obj.get("arguments")) |a| {
+        if (obj.get("arguments")) |a| {
         if (a != .object) return .{ .static = "arguments must be an object" };
         if (reject(tool, a.object)) |why| return .{ .static = why };
-    } else if (tool == .add_elements) return .{ .static = "add_elements: elements must be a non-empty array" };
+    } else if (tool == .add_elements) return .{ .static = "add_elements: elements must be a non-empty array" } else if (tool == .open_file or tool == .create_file) return .{ .static = "path required" };
 
     const added: usize = count: {
         if (tool != .add_elements) break :count 0;
@@ -145,10 +159,19 @@ fn callTool(gpa: Allocator, io: std.Io, port: u16, timeout_ms: u32, params: ?std
             defer gpa.free(q);
             return .{ .alloc = try std.fmt.allocPrint(gpa, "{{\"ok\":false,\"error\":{s}}}", .{q}) };
         },
-        .ok => |b| return .{ .alloc = shape(gpa, tool, added, b) catch |e| switch (e) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return .{ .static = "bad result" },
-        } },
+        .ok => |b| {
+            if (tool == .screenshot) {
+                const data = webpData(gpa, b) catch |e| switch (e) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => return .{ .static = "bad result" },
+                };
+                return .{ .image = data };
+            }
+            return .{ .alloc = shape(gpa, tool, added, b) catch |e| switch (e) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return .{ .static = "bad result" },
+            } };
+        },
     }
 }
 
@@ -185,6 +208,13 @@ fn reject(tool: Tool, args: std.json.ObjectMap) ?[]const u8 {
                 for (d.array.items) |el| if (el != .string) return "apply_scene: delete must be an array of strings";
             }
         },
+        .open_file, .create_file => {
+            const p = args.get("path") orelse return "path required";
+            if (p != .string or p.string.len == 0) return "path required";
+            if (!std.fs.path.isAbsolute(p.string)) return "path must be absolute";
+            if (tool == .create_file and !std.mem.endsWith(u8, p.string, ".excalidraw")) return "path must end in .excalidraw";
+            if (tool == .open_file and !std.mem.endsWith(u8, p.string, ".excalidraw.md") and !std.mem.endsWith(u8, p.string, ".excalidraw") and !std.mem.endsWith(u8, p.string, ".json")) return "path must be .excalidraw, .excalidraw.md, or .json";
+        },
         else => {},
     }
     return null;
@@ -202,6 +232,12 @@ fn paramsJson(gpa: Allocator, tool: Tool, arguments: ?std.json.Value) ![]u8 {
         const els = try protocol.jsonBytes(gpa, args.object.get("elements").?);
         defer gpa.free(els);
         return std.fmt.allocPrint(gpa, "{{\"create\":{s}}}", .{els});
+    }
+    if (tool == .open_file or tool == .create_file) {
+        const args = arguments.?;
+        const path = try protocol.jsonBytes(gpa, args.object.get("path").?);
+        defer gpa.free(path);
+        return std.fmt.allocPrint(gpa, "{{\"path\":{s}}}", .{path});
     }
     if (tool == .apply_scene) {
         if (arguments) |a| return protocol.jsonBytes(gpa, a);
@@ -233,15 +269,8 @@ fn shape(gpa: Allocator, tool: Tool, added: usize, raw: []const u8) ![]u8 {
             defer gpa.free(a);
             return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"elements\":{s},\"appState\":{s}}}", .{ e, a });
         },
-        .screenshot => {
-            if (parsed.value != .object) return error.BadResult;
-            const svg = parsed.value.object.get("svg") orelse return error.BadResult;
-            if (svg != .string) return error.BadResult;
-            const q = try protocol.quote(gpa, svg.string);
-            defer gpa.free(q);
-            return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"svg\":{s}}}", .{q});
-        },
-        .save_scene => {
+        .screenshot => return error.BadResult,
+        .save_scene, .open_file, .create_file => {
             if (parsed.value != .object) return error.BadResult;
             const path = parsed.value.object.get("path") orelse return error.BadResult;
             if (path != .string) return error.BadResult;
@@ -250,6 +279,15 @@ fn shape(gpa: Allocator, tool: Tool, added: usize, raw: []const u8) ![]u8 {
             return std.fmt.allocPrint(gpa, "{{\"ok\":true,\"path\":{s}}}", .{q});
         },
     }
+}
+
+fn webpData(gpa: Allocator, raw: []const u8) ![]u8 {
+    const parsed = std.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch return error.BadResult;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.BadResult;
+    const webp = parsed.value.object.get("webp") orelse return error.BadResult;
+    if (webp != .string or webp.string.len == 0) return error.BadResult;
+    return gpa.dupe(u8, webp.string);
 }
 
 fn transportError(e: PostError) []const u8 {
@@ -268,6 +306,8 @@ fn toolOf(name: []const u8) ?Tool {
     if (std.mem.eql(u8, name, "get_scene")) return .get_scene;
     if (std.mem.eql(u8, name, "screenshot")) return .screenshot;
     if (std.mem.eql(u8, name, "save_scene")) return .save_scene;
+    if (std.mem.eql(u8, name, "open_file")) return .open_file;
+    if (std.mem.eql(u8, name, "create_file")) return .create_file;
     return null;
 }
 
@@ -277,6 +317,8 @@ fn wireMethod(tool: Tool) []const u8 {
         .get_scene => "canvas.getScene",
         .screenshot => "canvas.screenshot",
         .save_scene => "file.save",
+        .open_file => "file.open",
+        .create_file => "file.create",
     };
 }
 
@@ -286,6 +328,14 @@ fn protocolVersion(params: ?std.json.Value) []const u8 {
     const v = p.object.get("protocolVersion") orelse return "2024-11-05";
     if (v != .string) return "2024-11-05";
     return v.string;
+}
+
+fn replyImage(gpa: Allocator, out: *std.Io.Writer, id_json: []const u8, data: []const u8) !void {
+    const q = try protocol.quote(gpa, data);
+    defer gpa.free(q);
+    const result = try std.fmt.allocPrint(gpa, "{{\"content\":[{{\"type\":\"image\",\"mimeType\":\"image/webp\",\"data\":{s}}}],\"isError\":false}}", .{q});
+    defer gpa.free(result);
+    try writeResult(out, id_json, result);
 }
 
 fn replyTool(gpa: Allocator, out: *std.Io.Writer, id_json: []const u8, text: []const u8, is_err: bool) !void {
@@ -491,8 +541,8 @@ test "stdio: eof returns, notifications are silent, initialize echoes, unknown m
     const parsed = try std.json.parseFromSlice(std.json.Value, gpa, list[0 .. list.len - 1], .{});
     defer parsed.deinit();
     const tools = parsed.value.object.get("result").?.object.get("tools").?.array;
-    try std.testing.expectEqual(@as(usize, 5), tools.items.len);
-    var names: [5][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 7), tools.items.len);
+    var names: [7][]const u8 = undefined;
     for (tools.items, 0..) |t, i| names[i] = t.object.get("name").?.string;
     std.mem.sort([]const u8, &names, {}, struct {
         fn less(_: void, a: []const u8, b: []const u8) bool {
@@ -501,9 +551,11 @@ test "stdio: eof returns, notifications are silent, initialize echoes, unknown m
     }.less);
     try std.testing.expectEqualStrings("add_elements", names[0]);
     try std.testing.expectEqualStrings("apply_scene", names[1]);
-    try std.testing.expectEqualStrings("get_scene", names[2]);
-    try std.testing.expectEqualStrings("save_scene", names[3]);
-    try std.testing.expectEqualStrings("screenshot", names[4]);
+    try std.testing.expectEqualStrings("create_file", names[2]);
+    try std.testing.expectEqualStrings("get_scene", names[3]);
+    try std.testing.expectEqualStrings("open_file", names[4]);
+    try std.testing.expectEqualStrings("save_scene", names[5]);
+    try std.testing.expectEqualStrings("screenshot", names[6]);
 
     const bad = try exchange(gpa, 1, 1000, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"nope\"}\n");
     defer gpa.free(bad);
@@ -518,6 +570,8 @@ test "tools/call rejects bad input without connecting" {
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"add_elements\",\"arguments\":{\"elements\":[{\"id\":\"x\"}]}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_scene\",\"arguments\":{\"update\":[{\"type\":\"rectangle\"}]}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"apply_scene\",\"arguments\":{\"delete\":[1]}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"open_file\",\"arguments\":{\"path\":\"drawing.excalidraw\"}}}\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"create_file\",\"arguments\":{\"path\":\"/tmp/drawing.json\"}}}\n",
         "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}\n",
     };
     for (cases) |line| {
@@ -600,11 +654,15 @@ test "apply_scene warnings and get_scene fields come from the HTTP body" {
     try std.testing.expect(std.mem.indexOf(u8, scene_body, "files") == null);
 
     const shot_rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"screenshot\",\"arguments\":{}}}\n";
-    const shot = try withApp(gpa, "200 OK", "{\"svg\":\"<svg/>\"}", shot_rpc);
+    const shot = try withApp(gpa, "200 OK", "{\"webp\":\"QUJD\"}", shot_rpc);
     defer gpa.free(shot);
-    const shot_body = try toolText(gpa, shot);
-    defer gpa.free(shot_body);
-    try std.testing.expectEqualStrings("{\"ok\":true,\"svg\":\"<svg/>\"}", shot_body);
+    const shot_parsed = try std.json.parseFromSlice(std.json.Value, gpa, shot[0 .. shot.len - 1], .{});
+    defer shot_parsed.deinit();
+    const block = shot_parsed.value.object.get("result").?.object.get("content").?.array.items[0];
+    try std.testing.expectEqualStrings("image", block.object.get("type").?.string);
+    try std.testing.expectEqualStrings("image/webp", block.object.get("mimeType").?.string);
+    try std.testing.expectEqualStrings("QUJD", block.object.get("data").?.string);
+    try std.testing.expect(shot_parsed.value.object.get("result").?.object.get("isError").?.bool == false);
 
     const save_rpc = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"save_scene\",\"arguments\":{}}}\n";
     const saved = try withApp(gpa, "200 OK", "{\"path\":\"/tmp/x.excalidraw\"}", save_rpc);

@@ -14,7 +14,7 @@ Build a desktop Excalidraw client with:
 - A central canvas (embedded Excalidraw in the system webview)
 - An MCP server so AI agents can create and edit diagrams programmatically
 
-The app is a single Zig binary (NanoUI shell and embedded webview) plus a sidecar MCP server process.
+The app is a single Zig binary (NanoUI shell, embedded webview, and the MCP server). `nanodraw --mcp` is a stdio bridge to that process. There is no sidecar.
 
 ### 1.1 Fixed architectural decisions
 
@@ -26,7 +26,7 @@ These are settled. Do not reopen them.
 | The sidebar is native NanoUI. | Low latency, testable offscreen, no second JS runtime for the sidebar. |
 | The canvas is embedded React and `@excalidraw/excalidraw`. | The full tool set, undo/redo, and export come with it. |
 | The Zig shell owns the active file state. | One source of truth for the sidebar and MCP. React does not track file identity. |
-| The MCP server is a separate process (Python or TS). | Reuses existing Excalidraw MCP tooling and isolates it from Zig rebuilds. |
+| MCP is `POST /mcp` on the app, plus `nanodraw --mcp` for stdio clients. | One binary. No Python or TypeScript sidecar. |
 | Auto-save is the default. Manual save flushes immediately. | Removes the "lost work" class of bug. |
 
 ---
@@ -56,7 +56,7 @@ These are settled. Do not reopen them.
 - Active file highlight
 
 #### MCP tools
-- `add_elements`, `apply_scene`, `get_scene`, `screenshot`, `save_scene`
+- `add_elements`, `apply_scene`, `get_scene`, `screenshot`, `save_scene`, `open_file`, `create_file`
 
 #### Window
 - Fixed split: sidebar and canvas
@@ -67,7 +67,7 @@ These are settled. Do not reopen them.
 - Rename, delete, duplicate, pin, search, thumbnails, context menus
 - Tabs, file watcher, cloud sync, collab, plugins, libraries, settings panel, templates
 - Resizable split, keyboard shortcuts (except Cmd+S as a force-flush), dirty indicator
-- MCP `list_files`, `open_file`, `create_file`, `query_elements`, `export_scene`
+- MCP `list_files`, `query_elements`, `export_scene`
 - Windows and Linux (the MVP targets macOS WKWebView only)
 
 If a requirement is not in §3, it does not exist for this build. Do not add nice-to-haves.
@@ -142,15 +142,16 @@ Each requirement has an ID and acceptance criteria.
 - Acceptance: Loading a valid file renders it. Loading a corrupt file reports an error and does not crash.
 
 #### FR-C3: Screenshot
-- On `canvas.screenshot`, the webview renders the current scene to SVG and returns the SVG string. PNG is optional and deferred to V1.
-- Acceptance: The MCP `screenshot` call returns a non-empty SVG that visually matches the canvas.
+- On `canvas.screenshot`, the webview renders the current scene to a WebP image at 1080p: it fits within 1920×1080 and keeps the aspect ratio.
+- The render comes from the scene, not the screen. It needs no OS screen recording permission and works when the window is hidden or in the background.
+- Acceptance: The MCP `screenshot` call returns a non-empty WebP that visually matches the whole scene, including its text.
 
 ### 3.4 MCP server
 
 #### FR-M1: Transport
-- The MCP server exposes tools over stdio to AI agents.
-- The server talks to the NanoUI app over a local WebSocket on a fixed port (default `7411`, configurable through an environment variable).
-- The Zig shell hosts the WebSocket endpoint, and the MCP sidecar is the client.
+- The app serves MCP JSON-RPC on `POST /mcp` at `127.0.0.1:7411` (`EXCALIDRAW_WS_PORT` overrides the port).
+- `nanodraw --mcp` is the stdio bridge. It forwards `tools/call` to that route and does not open a window.
+- `initialize` and `tools/list` on the bridge answer even when the app is closed.
 
 #### FR-M2: `add_elements`
 - Input: `{ elements: Element[] }` (Excalidraw element JSON).
@@ -169,8 +170,8 @@ Each requirement has an ID and acceptance criteria.
 - Acceptance: The returned elements match what is visible on the canvas.
 
 #### FR-M5: `screenshot`
-- Output: `{ svg: string }`.
-- Acceptance: The SVG is a faithful render of the current scene.
+- Output: MCP image content with `mimeType: "image/webp"` and base64 `data`, rendered as in FR-C3.
+- Acceptance: An agent can view the returned image directly. It is a faithful render of the current scene, within 1920×1080.
 
 #### FR-M6: `save_scene`
 - Behavior: flush the current scene to the active file path, the same flush that auto-save uses.
@@ -179,7 +180,19 @@ Each requirement has an ID and acceptance criteria.
 
 #### FR-M7: Error contract
 - Every tool returns `{ ok: false, error: string }` on failure. No tool throws a raw exception to the AI client.
-- Acceptance: Calling a tool with malformed input returns `{ ok: false, error }` and the sidecar keeps running.
+- Acceptance: Calling a tool with malformed input returns `{ ok: false, error }` and the `--mcp` process keeps running.
+
+#### FR-M8: `open_file`
+- Input: `{ path: string }`, an absolute path to a `.excalidraw`, `.json`, or `.excalidraw.md` file.
+- Behavior: open the file as the active file, the same as **Open file**. It keeps its name, and auto-save writes to it. Elements load through `restore`, unchanged. A `.excalidraw.md` file is Markdown: the drawing JSON is read out of the compressed block or a json fence. Saving that file rewrites the Markdown, keeps the text-elements section, and recompresses the drawing. The source is not replaced with raw JSON.
+- Output: `{ ok: true, path: string }`, sent after the scene has loaded.
+- Acceptance: After `open_file`, `get_scene` returns that file's elements. A missing or malformed file returns an error and the active file does not change.
+
+#### FR-M9: `create_file`
+- Input: `{ path: string }`, an absolute path ending in `.excalidraw`.
+- Behavior: create an empty drawing at the path and make it the active file.
+- Output: `{ ok: true, path: string }`.
+- Acceptance: The file exists at the path and shows in history. If the path already exists, the call returns an error and the file does not change.
 
 ### 3.5 Window
 
@@ -215,7 +228,7 @@ Each requirement has an ID and acceptance criteria.
 - Zig version: latest stable. Scaffold with `nui start excalidraw-client`.
 - Bridge: use NanoUI's generated typed bridge (JS client and TS declarations generated from Zig types). Do not hand-write JSON marshalling.
 - Webview assets: bundled into the Zig binary as static files and served from a local loopback origin.
-- No cloud and no network egress, except the local WebSocket to the MCP sidecar.
+- No cloud and no network egress, except loopback `POST /mcp` and the webview's loopback document routes.
 - SQLite: one database at `<app-data>/history.db`. Migrations use a simple versioned schema table.
 - State ownership: Zig owns `active_file_path`. React never decides which file is open.
 
@@ -282,7 +295,7 @@ Zig to webview:
 | `canvas.loadScene` | `{ request_id, path }` | `{ request_id, ok, error? }` |
 | `canvas.applyPatch` | `{ request_id, create?, update?, delete? }` | `{ request_id, ok, error? }` |
 | `canvas.getScene` | `{ request_id }` | `{ request_id, ok, elements, appState }` |
-| `canvas.screenshot` | `{ request_id }` | `{ request_id, ok, svg }` |
+| `canvas.screenshot` | `{ request_id }` | `{ request_id, ok, webp }` (base64) |
 
 Webview to Zig:
 
@@ -317,7 +330,19 @@ Webview to Zig:
 // request
 {}
 // response
-{ "svg": "<svg ...>" }
+{ "content": [{ "type": "image", "mimeType": "image/webp", "data": "<base64>" }] }
+
+// open_file
+// request
+{ "path": "/absolute/drawing.excalidraw" }
+// response
+{ "ok": true, "path": "/absolute/drawing.excalidraw" }
+
+// create_file
+// request
+{ "path": "/absolute/new.excalidraw" }
+// response
+{ "ok": true, "path": "/absolute/new.excalidraw" }
 
 // save_scene
 // request
@@ -326,13 +351,12 @@ Webview to Zig:
 { "ok": true, "path": "/Users/.../file.excalidraw" }
 ```
 
-### 7.3 Local WebSocket protocol (MCP sidecar and Zig)
+### 7.3 Loopback MCP (`POST /mcp`)
 
-- Port: `7411` (set with the environment variable `EXCALIDRAW_WS_PORT`)
-- Direction: the sidecar is the client, and Zig is the server.
-- Message envelope: `{ "id": "<uuid>", "method": "<bridge type>", "params": {...} }`
-- Response envelope: `{ "id": "<uuid>", "result": {...} }` or `{ "id": "<uuid>", "error": "..." }`
-- Heartbeat: Zig pings every 5s. The sidecar exits if no pong arrives within 15s, which prevents orphaned processes.
+- Port: `7411` (set with the environment variable `EXCALIDRAW_WS_PORT`). There is no WebSocket and no heartbeat.
+- `nanodraw --mcp` posts one JSON-RPC body per call. The app posts the canvas envelope `{ "id", "method", "params" }` on the same route.
+- Canvas methods: `canvas.applyPatch`, `canvas.getScene`, `canvas.screenshot`, `file.save`, `file.open`, `file.create`.
+- Response: `200` and the raw result JSON, or `500` and an error string. `--mcp` has a 15s read deadline.
 
 ---
 
@@ -363,10 +387,10 @@ Execute in this order. Each milestone must pass its acceptance checks before the
 - The sidebar shows the active file, and grouping updates on open.
 - Gate: The full loop works. New, draw, wait 1s, file on disk, reopen, same scene.
 
-### M5: MCP sidecar (1 day)
-- Write the sidecar in Python or TS with a WebSocket client to Zig and an MCP stdio server.
-- Implement `add_elements`, `apply_scene`, `get_scene`, `screenshot`, `save_scene`.
-- Gate: From an MCP client, `add_elements` followed by `screenshot` returns an SVG containing the new shape.
+### M5: MCP in the Zig binary (1 day)
+- Serve MCP on `POST /mcp`. `nanodraw --mcp` is the stdio bridge.
+- Implement `add_elements`, `apply_scene`, `get_scene`, `screenshot`, `save_scene`, `open_file`, `create_file`.
+- Gate: From an MCP client, `add_elements` followed by `screenshot` returns a WebP image showing the new shape.
 
 ### M6: End-to-end verification (0.5 day)
 - Run the full loop: open the app, an AI adds a shape via MCP, take a screenshot, save, and confirm the sidebar shows the file.
@@ -388,7 +412,7 @@ The MVP is done when all of the following are true:
    - Take a `screenshot` and see the rectangle
    - Persist with `save_scene`
    - See the file appear in history after the save
-5. All 5 MCP tools pass their FR acceptance criteria in §3.4.
+5. All 7 MCP tools pass their FR acceptance criteria in §3.4.
 6. `LOG_LEVEL=debug` produces structured logs, and a malformed file load shows an error without crashing.
 7. No out-of-scope features (§2.2) have been added.
 
@@ -404,12 +428,12 @@ Unit tests (Zig):
 
 Integration tests:
 - Bridge: `loadScene`, then the `scene.loaded` event, then the SQLite write
-- MCP: a mock WebSocket server asserts the correct bridge messages for each tool
+- MCP: a mock `POST /mcp` asserts the correct bridge messages for each tool
 
 Manual and agent tests:
 - Full M4 and M6 loops through BrowserHarness
 - Corrupt file load: edit an `.excalidraw` file to invalid JSON, then assert the error UI and no crash
-- Kill the MCP sidecar mid-operation, then assert that Zig recovers
+- Stop `nanodraw --mcp` mid-operation, then assert that the app keeps the scene and the next call works
 
 ---
 
@@ -419,7 +443,7 @@ Manual and agent tests:
 |---|---|
 | The NanoUI webview bridge has undocumented limits. | Prototype the bridge in M3 before committing to message shapes. Keep patches small. |
 | Bundling React into the Zig binary is not obvious. | Serve from loopback HTTP through Zig's static asset handler. Do not try to inline it into the webview. |
-| The MCP sidecar is orphaned on a crash. | Use the heartbeat (§7.3). Zig kills the child on exit. |
+| A stdio client keeps a dead `--mcp` process. | The bridge exits with stdin. It does not own the app, and the app does not spawn it. |
 | Excalidraw version drift breaks the bridge. | Pin `@excalidraw/excalidraw` and record the exact version in `package.json` and the lockfile. |
 | `updateScene` replaces the scene instead of patching it. | Build the final element array in the webview before calling it. Pass the full array from `apply_scene`. |
 | macOS WKWebView devtools are unavailable in release builds. | Enable devtools in debug builds only, and document how to open them. |
@@ -434,7 +458,7 @@ Drop this section into `AGENTS.md` at the repo root.
 # AGENTS.md: Excalidraw Zig client (MVP)
 
 ## Project
-Native NanoUI shell (Zig), embedded Excalidraw webview, and an MCP sidecar.
+Native NanoUI shell (Zig), embedded Excalidraw webview, and MCP on `POST /mcp`.
 Read SRS.md for the full spec. This file summarizes the rules for autonomous coding.
 
 ## Golden rules
@@ -452,13 +476,13 @@ Read SRS.md for the full spec. This file summarizes the rules for autonomous cod
 - Build:       `nui build`
 - Test:        `zig build test`
 - Snapshot:    `nui snapshot` (native UI only)
-- Web build:   `cd web && npm ci && npm run build`
-- MCP:         `python -m mcp_server` or `node mcp/dist/index.js`
+- Web build:   `cd web && bun install --frozen-lockfile && bun run build`
+- MCP:         `zig build` then `./zig-out/bin/nanodraw --mcp` while the app is open
 
 ## Directory layout
-- `src/`            Zig app: sidebar, bridge, SQLite, window
+- `src/`            Zig app: sidebar, bridge, SQLite, window, MCP
 - `web/`            React and Excalidraw, bundled into the Zig binary
-- `mcp/`            MCP sidecar (Python or TS)
+- `scripts/`        macOS app bundle and disk image
 - `assets/`         Icons and static files served by Zig
 - `SRS.md`          The spec
 - `AGENTS.md`       This file
