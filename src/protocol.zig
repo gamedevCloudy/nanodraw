@@ -1,6 +1,7 @@
 //! The only wire contract: bridge types (NanoUI generator input) and the POST /mcp envelope.
 const std = @import("std");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 
 pub const DocId = u32; // issued by Core per load; never reused within a process
 pub const RequestId = u32; // issued by Core per canvas call; never reused within a process
@@ -73,6 +74,7 @@ fn appendQuoted(list: *std.ArrayList(u8), gpa: Allocator, s: []const u8) Allocat
         '\t' => try list.appendSlice(gpa, "\\t"),
         0...8, 11, 12, 14...31 => {
             var b: [6]u8 = undefined;
+            // This prong only admits ch <= 0x1f, which prints as "\u" and exactly four hex digits, so all six bytes fit.
             try list.appendSlice(gpa, std.fmt.bufPrint(&b, "\\u{x:0>4}", .{ch}) catch unreachable);
         },
         else => try list.append(gpa, ch),
@@ -84,14 +86,12 @@ fn writeValue(list: *std.ArrayList(u8), gpa: Allocator, v: std.json.Value) Alloc
     switch (v) {
         .null => try list.appendSlice(gpa, "null"),
         .bool => |b| try list.appendSlice(gpa, if (b) "true" else "false"),
-        .integer, .float => {
-            var b: [64]u8 = undefined;
-            const s = switch (v) {
-                .integer => |i| std.fmt.bufPrint(&b, "{d}", .{i}),
-                .float => |f| std.fmt.bufPrint(&b, "{d}", .{f}),
-                else => unreachable,
-            } catch unreachable; // 64 bytes fit any i64/f64 in {d}; non-finite floats are not valid JSON input
-            try list.appendSlice(gpa, s);
+        .integer => |i| try list.print(gpa, "{d}", .{i}),
+        .float => |f| {
+            // JSON has no inf or nan, and std.json keeps such numbers as number_string.
+            assert(std.math.isFinite(f));
+            // {d} spells a finite f64 out in full decimal, which runs past 300 bytes for 1e308.
+            try list.print(gpa, "{d}", .{f});
         },
         .number_string => |s| try list.appendSlice(gpa, s),
         .string => |s| try appendQuoted(list, gpa, s),
@@ -137,6 +137,19 @@ test "parseMcpCall round trip" {
     const n = try quote(gpa, "bad\nthing");
     defer gpa.free(n);
     try std.testing.expectEqualStrings("\"bad\\nthing\"", n);
+}
+
+test "jsonBytes keeps extreme finite floats" {
+    const gpa = std.testing.allocator;
+    const in = try std.json.parseFromSlice(std.json.Value, gpa, "{\"big\":1e308,\"tiny\":5e-324}", .{});
+    defer in.deinit();
+    const bytes = try jsonBytes(gpa, in.value);
+    defer gpa.free(bytes);
+    const re = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
+    defer re.deinit();
+    // 1e308 comes back as a 309-digit integer, which overflows i64 and so stays a number_string.
+    try std.testing.expectEqual(@as(f64, 1e308), try std.fmt.parseFloat(f64, re.value.object.get("big").?.number_string));
+    try std.testing.expectEqual(@as(f64, 5e-324), re.value.object.get("tiny").?.float);
 }
 
 test "parseMcpCall rejects bad envelopes and defaults params" {

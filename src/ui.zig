@@ -9,7 +9,10 @@ const protocol = @import("protocol.zig");
 const view = @import("view.zig");
 const log = @import("log.zig");
 
+const assert = std.debug.assert;
+
 var gpa: std.mem.Allocator = undefined;
+var main_thread: std.Thread.Id = undefined;
 var mailbox: *core.Mailbox = undefined;
 var app: *nanoui.App = undefined;
 // Cleared by onClose: a closed window's memory is freed, so touching it crashes.
@@ -77,6 +80,7 @@ var bridge: Bridge = .{};
 /// Creates the app and the one window. Main thread, before the core/net threads emit anything.
 pub fn init(init_: std.process.Init, url: []const u8, mb: *core.Mailbox) !void {
     gpa = init_.gpa;
+    main_thread = std.Thread.getCurrentId();
     mailbox = mb;
     // The window closing must not stop the loop before core's quit flush runs; core's `.exit` ends the process.
     app = try nanoui.App.create(init_, .{ .name = "Nanodraw", .quit_on_last_window_closed = false });
@@ -100,7 +104,12 @@ pub fn run() void {
     // Keep pumping the run loop: Event.emit and the page's replies travel through the main queue, which a
     // sleeping main thread never drains (the flush would always hit core's grace timeout).
     mailbox.post(.quit);
-    while (true) nanoui.runFor(1);
+    // Core's `.exit` ends the process from its own thread, so this pump has nothing to count down to.
+    while (true) {
+        // Only the main thread drains the queue the flush travels through; a pump elsewhere would hang the quit.
+        assert(std.Thread.getCurrentId() == main_thread);
+        nanoui.runFor(1);
+    }
 }
 
 /// Close button / Cmd+W: keep the window so core's quit flush goes through the canvas; core's `.exit` ends the process.

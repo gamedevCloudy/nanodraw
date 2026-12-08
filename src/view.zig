@@ -1,5 +1,6 @@
 //! Pure ViewModel build; `localDay` is the only libc call.
 const std = @import("std");
+const assert = std.debug.assert;
 const Allocator = std.mem.Allocator;
 const store = @import("store.zig");
 const core = @import("core.zig");
@@ -62,6 +63,8 @@ fn header(gpa: Allocator, day: i32, today: i32) ![]const u8 {
     if (day == today - 1) return "Yesterday";
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     const ymd = civilFromDays(day);
+    assert(ymd.m >= 1);
+    assert(ymd.m <= months.len);
     return std.fmt.allocPrint(gpa, "{s} {d}, {d}", .{ months[ymd.m - 1], ymd.d, ymd.y });
 }
 
@@ -83,7 +86,7 @@ fn daysFromCivil(y_in: i32, m: i32, d: i32) i32 {
     return era * 146097 + doe - 719468;
 }
 
-fn civilFromDays(z_in: i32) struct { y: i32, m: usize, d: i32 } {
+fn civilFromDays(z_in: i32) struct { y: i32, m: u4, d: i32 } {
     const z = z_in + 719468;
     const era = @divFloor(z, 146097);
     const doe = z - era * 146097;
@@ -103,7 +106,7 @@ test "civil round trip" {
     const d = daysFromCivil(2026, 11, 3);
     const c = civilFromDays(d);
     try std.testing.expectEqual(@as(i32, 2026), c.y);
-    try std.testing.expectEqual(@as(usize, 11), c.m);
+    try std.testing.expectEqual(@as(u4, 11), c.m);
     try std.testing.expectEqual(@as(i32, 3), c.d);
     try std.testing.expectEqual(@as(i32, 0), daysFromCivil(1970, 1, 1));
 }
