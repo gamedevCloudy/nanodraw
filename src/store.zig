@@ -246,6 +246,22 @@ pub const Store = struct {
         }
         return st.?;
     }
+
+    /// Moves the file, then the history row. Does not replace an existing destination.
+    pub fn repath(self: *Store, from: Path, to: Path) !void {
+        if (std.mem.eql(u8, from, to)) return;
+        if (std.Io.Dir.openFileAbsolute(io(), to, .{})) |f| {
+            f.close(io());
+            return error.PathAlreadyExists;
+        } else |err| if (err != error.FileNotFound) return err;
+        try std.Io.Dir.renameAbsolute(from, to, io());
+        errdefer std.Io.Dir.renameAbsolute(to, from, io()) catch {};
+        const st = try self.prepare("UPDATE files SET path = ?1 WHERE path = ?2");
+        defer _ = c.sqlite3_finalize(st);
+        bindText(st, 1, to);
+        bindText(st, 2, from);
+        try stepDone(st);
+    }
 };
 
 // SQLITE_STATIC (null destructor): the bound slice outlives the statement in every caller.
@@ -258,6 +274,18 @@ fn stepDone(st: *c.sqlite3_stmt) !void {
 }
 
 pub const empty_scene = "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"nanodraw\",\"elements\":[],\"appState\":{},\"files\":{}}";
+
+/// `name` is a single file name and keeps `from`'s extension (`.excalidraw.md` stays whole).
+pub fn sameDirName(from: []const u8, name: []const u8) error{BadName}!void {
+    if (name.len == 0 or name.len > 240) return error.BadName;
+    if (std.mem.indexOfAny(u8, name, "/\\\x00") != null) return error.BadName;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return error.BadName;
+    const suf = if (std.mem.endsWith(u8, from, ".excalidraw.md"))
+        ".excalidraw.md"
+    else
+        std.fs.path.extension(from);
+    if (suf.len < 2 or !std.mem.endsWith(u8, name, suf) or name.len == suf.len) return error.BadName;
+}
 
 /// Creates `path` only when it does not exist. Does not replace an existing file.
 pub fn createNew(path: []const u8) !void {
@@ -456,9 +484,24 @@ test "store: draft path monotonic, CRUD, repath, reconcile" {
     defer gpa.free(made);
     try std.testing.expectEqualStrings(empty_scene, made);
     try std.testing.expectError(error.PathAlreadyExists, createNew(fresh));
-    const still = try Store.readScene(gpa, fresh);
-    defer gpa.free(still);
-    try std.testing.expectEqualStrings(empty_scene, still);
+    try store_mod_name();
+    const renamed = try std.fmt.allocPrint(gpa, "{s}/renamed.excalidraw", .{root});
+    defer gpa.free(renamed);
+    try s.repath(fresh, renamed);
+    const moved_bytes = try Store.readScene(gpa, renamed);
+    defer gpa.free(moved_bytes);
+    try std.testing.expectEqualStrings(empty_scene, moved_bytes);
+    try std.testing.expectError(error.FileNotFound, Store.readScene(gpa, fresh));
+    try std.testing.expectError(error.PathAlreadyExists, s.repath(p2, renamed));
+}
+
+fn store_mod_name() !void {
+    try sameDirName("/d/a.excalidraw", "b.excalidraw");
+    try sameDirName("/d/a.excalidraw.md", "b.excalidraw.md");
+    try std.testing.expectError(error.BadName, sameDirName("/d/a.excalidraw", "../b.excalidraw"));
+    try std.testing.expectError(error.BadName, sameDirName("/d/a.excalidraw", "b.json"));
+    try std.testing.expectError(error.BadName, sameDirName("/d/a.excalidraw.md", "b.excalidraw"));
+    try std.testing.expectError(error.BadName, sameDirName("/d/a.excalidraw", "."));
 }
 
 const obsidian_scene = "{\"type\":\"excalidraw\",\"version\":2,\"elements\":[{\"id\":\"keep\",\"type\":\"text\",\"text\":\"Hello\",\"x\":0,\"y\":0}],\"appState\":{},\"files\":{}}";

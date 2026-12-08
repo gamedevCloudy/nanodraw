@@ -12,6 +12,7 @@ export interface Bridge {
   newFile(): void;
   openFile(): void;
   openPath(path: string): void;
+  renameFile(path: string, name: string): void;
   copyLogs(): void;
   onCanvasRequest(cb: (r: CanvasRequest) => void): void;
   canvasReply(r: CanvasReply): void;
@@ -46,5 +47,6 @@ export const bridge: Bridge = {
   newFile: () => fire("newFile"),
   openFile: () => fire("openFile"),
   openPath: (p) => fire("openPath", p),
+  renameFile: (p, name) => fire("renameFile", p, name),
   copyLogs: () => fire("copyLogs"),
 };

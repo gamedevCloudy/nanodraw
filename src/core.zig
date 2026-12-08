@@ -53,6 +53,7 @@ pub const Event = union(enum) {
     new_file,
     open: struct { path: Path, via: OpenVia },
     save_as: Path,
+    rename: struct { path: Path, name: []const u8 },
     quit, // ui.zig
     canvas_ready,
     canvas_reply: CanvasReply, // ui.zig (bridge)
@@ -296,6 +297,16 @@ pub const Core = struct {
                     return self.submitFailed(e);
                 };
             },
+            .rename => |r| self.renameTo(r.path, r.name) catch |e| {
+                const msg: []const u8 = switch (e) {
+                    error.BadName => "rename: use a file name, not a path",
+                    error.PathAlreadyExists => "a file with that name already exists",
+                    error.FileNotFound => "that file is no longer there",
+                    else => "couldn't rename the file",
+                };
+                self.setErr(null, msg) catch {};
+                self.publish() catch {};
+            },
             .quit => {
                 log.info("quit: flushing doc {d}", .{self.active});
                 self.quit_at = nowMs() + quit_grace_ms;
@@ -421,6 +432,29 @@ pub const Core = struct {
             std.mem.endsWith(u8, p.string, ".excalidraw.md") or std.mem.endsWith(u8, p.string, ".excalidraw") or std.mem.endsWith(u8, p.string, ".json");
         if (!ok) return error.BadExt;
         return self.arena.allocator().dupe(u8, p.string);
+    }
+
+    fn renameTo(self: *Core, from: []const u8, name: []const u8) !void {
+        try store_mod.sameDirName(from, name);
+        const dir = std.fs.path.dirname(from) orelse return error.BadName;
+        const dest = try std.fmt.allocPrint(self.gpa, "{s}/{s}", .{ dir, name });
+        defer self.gpa.free(dest);
+        if (std.mem.eql(u8, from, dest)) return;
+        try self.store.repath(from, dest);
+        const kept = try self.arena.allocator().dupe(u8, dest);
+        var it = self.docs.iterator();
+        while (it.next()) |e| {
+            const d = e.value_ptr;
+            if (d.path) |p| {
+                if (std.mem.eql(u8, p, from)) d.path = kept;
+            }
+            if (d.row) |p| {
+                if (std.mem.eql(u8, p, from)) d.row = kept;
+            }
+        }
+        self.err = null;
+        log.info("file rename: {s}", .{kept});
+        try self.publish();
     }
 
     fn notReady(self: *Core) !void {
@@ -580,6 +614,39 @@ test "core: ready -> new_file -> write -> sidebar row; failed load keeps active"
     // a second reply for the same request is consumed once and ignored
     c.handle(.{ .canvas_reply = .{ .request_id = r2.items[0].request_id, .err = null } });
     try std.testing.expectEqual(before, c.active);
+}
+
+test "core: rename moves the open file and rejects a path" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    c.handle(.canvas_ready);
+    var reqs = try f.canvasReqs();
+    c.handle(.{ .canvas_reply = .{ .request_id = reqs.items[0].request_id, .err = null } });
+    reqs.deinit(std.testing.allocator);
+    _ = c.takeEffects();
+
+    const src = try std.fmt.allocPrint(std.testing.allocator, "{s}/drafts/Untitled-1.excalidraw", .{f.store.app_data});
+    defer std.testing.allocator.free(src);
+    try store_mod.createNew(src);
+    c.handle(.{ .open = .{ .path = src, .via = .sidebar } });
+    reqs = try f.canvasReqs();
+    c.handle(.{ .canvas_reply = .{ .request_id = reqs.items[0].request_id, .err = null } });
+    reqs.deinit(std.testing.allocator);
+    _ = c.takeEffects();
+
+    c.handle(.{ .rename = .{ .path = src, .name = "../x.excalidraw" } });
+    try std.testing.expectEqualStrings("rename: use a file name, not a path", c.err.?.msg);
+    _ = c.takeEffects();
+
+    c.handle(.{ .rename = .{ .path = src, .name = "Named.excalidraw" } });
+    const path = c.docs.get(c.active).?.path.?;
+    try std.testing.expect(std.mem.endsWith(u8, path, "/drafts/Named.excalidraw"));
+    try std.testing.expect(c.err == null);
+    const bytes = try Store.readScene(std.testing.allocator, path);
+    defer std.testing.allocator.free(bytes);
+    try std.testing.expectEqualStrings(store_mod.empty_scene, bytes);
 }
 
 test "core: mcp slot completes on not-ready, result, warnings, save, and busy" {

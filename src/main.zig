@@ -70,6 +70,10 @@ fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox) void {
             switch (ev) { // ui posts gpa-owned paths; core dupes what it keeps
                 .open => |o| gpa.free(o.path),
                 .save_as => |p| gpa.free(p),
+                .rename => |r| {
+                    gpa.free(r.path);
+                    gpa.free(r.name);
+                },
                 else => {},
             }
         }

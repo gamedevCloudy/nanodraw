@@ -24,7 +24,7 @@ const ViewEvent = nanoui.Event("viewModel", view.ViewModel);
 
 /// JS -> Zig calls (`Bridge.canvasReady()` ...), run on the main thread. Paths posted are gpa-owned; main's core loop frees them.
 const Bridge = struct {
-    pub const nanoui_params = .{ .canvasReply = .{"r"}, .openPath = .{"path"} };
+    pub const nanoui_params = .{ .canvasReply = .{"r"}, .openPath = .{"path"}, .renameFile = .{ "path", "name" } };
 
     pub fn canvasReady(_: *Bridge) void {
         mailbox.post(.canvas_ready);
@@ -53,6 +53,15 @@ const Bridge = struct {
 
     pub fn openPath(_: *Bridge, path: []const u8) void {
         mailbox.post(.{ .open = .{ .path = gpa.dupe(u8, path) catch return, .via = .sidebar } });
+    }
+
+    pub fn renameFile(_: *Bridge, path: []const u8, name: []const u8) void {
+        const p = gpa.dupe(u8, path) catch return;
+        const n = gpa.dupe(u8, name) catch {
+            gpa.free(p);
+            return;
+        };
+        mailbox.post(.{ .rename = .{ .path = p, .name = n } });
     }
 
     /// "Copy logs" fallback when WebKit refuses the page's clipboard write: the bridge only rings, the bytes stay native.
@@ -128,4 +137,3 @@ pub fn sendCanvas(req: protocol.CanvasRequest) void {
 pub fn fatal(msg: []const u8) void {
     _ = nanoui.dialog.message(.{ .title = "Nanodraw", .detail = msg, .kind = .critical });
 }
-
