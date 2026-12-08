@@ -64,6 +64,7 @@ fn portFromEnv(init: std.process.Init) !u16 {
 
 fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox) void {
     dispatch(c); // initial effects (first view, etc.)
+    // Core lives as long as the process: only the `.exit` effect in dispatch ends it, so no iteration cap applies.
     while (true) {
         if (mb.wait(250)) |ev| {
             c.handle(ev);
@@ -77,8 +78,11 @@ fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox) void {
                 else => {},
             }
         }
-        c.tick(std.Io.Clock.real.now(store.io()).toMilliseconds());
+        const now_ms = std.Io.Clock.real.now(store.io()).toMilliseconds();
+        c.tick(now_ms);
         dispatch(c);
+        // A quit past its grace period must have ended the process in dispatch; otherwise the app never closes.
+        if (c.quit_at) |deadline| std.debug.assert(now_ms < deadline);
     }
 }
 

@@ -2,6 +2,7 @@
 //! Each boot moves app.log to app.prev.log (replacing it), so the logs hold this session and the one before.
 //! Wire up in main.zig: `pub const std_options: std.Options = .{ .logFn = @import("log.zig").logFn, .log_level = .debug };`
 const std = @import("std");
+const assert = std.debug.assert;
 
 /// Past this many bytes a session stops logging (one marker line says so); the boot lines are the evidence worth keeping.
 const max_bytes = 1 << 20;
@@ -58,8 +59,11 @@ pub fn logFn(
     var out: [4096]u8 = undefined;
     const head = std.fmt.bufPrint(&out, "{{\"ts\":{d},\"level\":\"{s}\",\"scope\":\"{s}\",\"msg\":\"", .{ std.Io.Clock.real.now(io()).toMilliseconds(), @tagName(level), @tagName(scope) }) catch return;
     var n = head.len;
+    // The widest escape is `\u00XX`, and the closing quote, brace and newline must still fit after it.
+    const escape_max = 6;
+    const tail = "\"}\n";
     for (msg) |ch| {
-        if (n + 8 > out.len) break;
+        if (n + escape_max + tail.len > out.len) break;
         switch (ch) {
             '"', '\\' => {
                 out[n] = '\\';
@@ -78,8 +82,9 @@ pub fn logFn(
             },
         }
     }
-    @memcpy(out[n..][0..3], "\"}\n");
-    n += 3;
+    assert(n + tail.len <= out.len);
+    @memcpy(out[n..][0..tail.len], tail);
+    n += tail.len;
     mutex.lockUncancelable(io());
     defer mutex.unlock(io());
     const f = file orelse return;
@@ -111,6 +116,30 @@ test "logFn writes an escaped JSON line" {
     defer parsed.deinit();
     try std.testing.expectEqualStrings("say \"hi\"\n5", parsed.value.object.get("msg").?.string);
     try std.testing.expectEqualStrings("core", parsed.value.object.get("scope").?.string);
+}
+
+test "logFn truncates a message of control bytes inside the line buffer" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", std.testing.allocator);
+    defer std.testing.allocator.free(root);
+    init(root);
+    min_level = .info;
+    const ctrl: [1024]u8 = @splat(1);
+    const pad = "aaaaaa";
+    // Each escape is six bytes, so six pad lengths land the truncation on every offset near the buffer end.
+    for (0..pad.len + 1) |k| logFn(.info, .core, "{s}{s}", .{ pad[0..k], &ctrl });
+    file.?.close(io());
+    file = null;
+    const got = try tmp.dir.readFileAlloc(std.testing.io, "logs/app.log", std.testing.allocator, .limited(64 * 1024));
+    defer std.testing.allocator.free(got);
+    var lines = std.mem.tokenizeScalar(u8, got, '\n');
+    var count: usize = 0;
+    while (lines.next()) |line| : (count += 1) {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, line, .{});
+        parsed.deinit();
+    }
+    try std.testing.expectEqual(pad.len + 1, count);
 }
 
 test "init moves app.log to app.prev.log, replacing an older one; readAll puts the previous session first" {

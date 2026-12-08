@@ -11,8 +11,18 @@ const mcp = @import("mcp.zig");
 
 const log = std.log.scoped(.net);
 const netio = std.Io.net;
+const assert = std.debug.assert;
 const max_head = 16 * 1024;
 const max_body = 256 * 1024 * 1024; // scenes with embedded images
+/// Loopback clients write the head in one or two segments, so a peer still trickling past this is holding a thread.
+const max_head_reads = 64;
+/// A max-size body averaging under 1 KiB per read is a peer trickling bytes, not an upload.
+const max_body_reads = max_body / 1024;
+comptime {
+    // Every read that does not end the stream adds at least one byte, so a larger cap could never be reached.
+    assert(max_head_reads <= max_head);
+    assert(max_body_reads <= max_body);
+}
 const blank_scene = "{\"type\":\"excalidraw\",\"version\":2,\"source\":\"nanodraw\",\"elements\":[],\"appState\":{},\"files\":{}}";
 
 pub const Net = struct {
@@ -38,7 +48,10 @@ pub const Net = struct {
     }
 
     pub fn serve(self: *Net) void {
+        // The listener serves for the life of the app and returns only once the socket stops listening.
         while (true) {
+            // A port of zero means the listener was never bound, and accept would fail on every turn.
+            assert(self.server.socket.address.getPort() > 0);
             const stream = self.server.accept(io()) catch |e| {
                 log.err("accept: {s}", .{@errorName(e)});
                 if (e == error.SocketNotListening or e == error.Canceled) return;
@@ -109,6 +122,8 @@ pub const Net = struct {
 
     fn data(self: *Net, r: *Reader, head: []const u8, method: []const u8, path: []const u8) !void {
         const s = r.stream;
+        // request routes only "/doc/" and "/rpc/" here; a shorter path would index past the end.
+        assert(path.len >= "/doc/".len);
         const is_doc = path[1] == 'd';
         const id = std.fmt.parseInt(u32, path[5..], 10) catch return respond(s, 404, "text/plain", "bad id");
         if (std.mem.eql(u8, method, "GET")) {
@@ -137,7 +152,7 @@ pub const Net = struct {
             return respond(s, 200, "application/json", bytes);
         }
         if (!std.mem.eql(u8, method, "PUT")) return respond(s, 405, "text/plain", "method not allowed");
-        const len = std.fmt.parseInt(usize, header(head, "Content-Length") orelse "", 10) catch return respond(s, 411, "text/plain", "length required");
+        const len = contentLength(head) orelse return respond(s, 411, "text/plain", "length required");
         if (len > max_body) return respond(s, 413, "text/plain", "too large");
         const body = try self.gpa.alloc(u8, len);
         r.readExact(body) catch |e| {
@@ -167,7 +182,7 @@ pub const Net = struct {
         // Browsers send Origin. --mcp does not, and it does not know the bearer token.
         if (header(head, "Origin") != null) return respond(s, 403, "text/plain", "origin not allowed");
         if (!std.mem.eql(u8, method, "POST")) return respond(s, 405, "text/plain", "method not allowed");
-        const len = std.fmt.parseInt(usize, header(head, "Content-Length") orelse "", 10) catch return respond(s, 411, "text/plain", "length required");
+        const len = contentLength(head) orelse return respond(s, 411, "text/plain", "length required");
         if (len > max_body) return respond(s, 413, "text/plain", "too large");
         const body = try self.gpa.alloc(u8, len);
         r.readExact(body) catch |e| {
@@ -216,6 +231,14 @@ fn header(head: []const u8, name: []const u8) ?[]const u8 {
     return null;
 }
 
+/// The header is untrusted and parseInt also takes `+` and `_`, so only plain digits pass. Callers still check max_body.
+fn contentLength(head: []const u8) ?usize {
+    const value = header(head, "Content-Length") orelse return null;
+    if (value.len == 0) return null;
+    for (value) |c| if (!std.ascii.isDigit(c)) return null;
+    return std.fmt.parseInt(usize, value, 10) catch null;
+}
+
 fn respond(s: netio.Stream, code: u16, ctype: []const u8, body: []const u8) !void {
     const reason = switch (code) {
         200 => "OK",
@@ -241,6 +264,8 @@ fn io() std.Io {
 }
 
 fn readSome(s: netio.Stream, dst: []u8) !usize {
+    // An empty read returns 0, which every caller takes as the peer closing the stream.
+    assert(dst.len > 0);
     var v = [1][]u8{dst};
     return s.read(io(), &v);
 }
@@ -254,12 +279,12 @@ fn writeAll(s: netio.Stream, bytes: []const u8) !void {
 fn mime(path: []const u8) []const u8 {
     const ext = std.fs.path.extension(path);
     const table = [_][2][]const u8{
-        .{ ".html", "text/html; charset=utf-8" },    .{ ".js", "text/javascript" },
-        .{ ".mjs", "text/javascript" },              .{ ".css", "text/css" },
-        .{ ".json", "application/json" },            .{ ".svg", "image/svg+xml" },
-        .{ ".png", "image/png" },                    .{ ".woff2", "font/woff2" },
-        .{ ".woff", "font/woff" },                   .{ ".ttf", "font/ttf" },
-        .{ ".wasm", "application/wasm" },            .{ ".map", "application/json" },
+        .{ ".html", "text/html; charset=utf-8" }, .{ ".js", "text/javascript" },
+        .{ ".mjs", "text/javascript" },           .{ ".css", "text/css" },
+        .{ ".json", "application/json" },         .{ ".svg", "image/svg+xml" },
+        .{ ".png", "image/png" },                 .{ ".woff2", "font/woff2" },
+        .{ ".woff", "font/woff" },                .{ ".ttf", "font/ttf" },
+        .{ ".wasm", "application/wasm" },         .{ ".map", "application/json" },
     };
     for (table) |e| if (std.mem.eql(u8, ext, e[0])) return e[1];
     return "application/octet-stream";
@@ -273,31 +298,40 @@ const Reader = struct {
     end: usize = 0,
 
     fn readHead(r: *Reader) ![]const u8 {
-        while (true) {
-            if (std.mem.indexOf(u8, r.buf[0..r.end], "\r\n\r\n")) |i| {
-                r.pos = i + 4;
-                return r.buf[0..i];
-            }
+        // The buffer is the head's byte cap, and the search below assumes it starts empty.
+        assert(r.buf.len > 0);
+        assert(r.buf.len <= max_head);
+        assert(r.end == 0);
+        var reads: u32 = 0;
+        while (reads < max_head_reads) : (reads += 1) {
             if (r.end == r.buf.len) return error.HeadTooLarge;
             const n = try readSome(r.stream, r.buf[r.end..]);
             if (n == 0) return error.EndOfStream;
             r.end += n;
+            if (std.mem.indexOf(u8, r.buf[0..r.end], "\r\n\r\n")) |i| {
+                r.pos = i + 4;
+                return r.buf[0..i];
+            }
         }
+        return error.HeadTooManyReads;
     }
 
     fn readExact(r: *Reader, dst: []u8) !void {
-        var got: usize = 0;
-        while (got < dst.len) {
-            if (r.pos < r.end) {
-                const n = @min(r.end - r.pos, dst.len - got);
-                @memcpy(dst[got..][0..n], r.buf[r.pos..][0..n]);
-                r.pos += n;
-                got += n;
-            } else {
-                const n = try readSome(r.stream, dst[got..]);
-                if (n == 0) return error.EndOfStream;
-                got += n;
-            }
+        // The caller checked Content-Length against max_body; past it the read cap below no longer holds.
+        assert(dst.len <= max_body);
+        assert(r.pos <= r.end);
+        assert(r.end <= r.buf.len);
+        // Bytes that arrived with the head come first; nothing refills the buffer, so this copies once.
+        const buffered = @min(r.end - r.pos, dst.len);
+        @memcpy(dst[0..buffered], r.buf[r.pos..][0..buffered]);
+        r.pos += buffered;
+        var got: usize = buffered;
+        var reads: u32 = 0;
+        while (got < dst.len) : (reads += 1) {
+            if (reads == max_body_reads) return error.BodyTooManyReads;
+            const n = try readSome(r.stream, dst[got..]);
+            if (n == 0) return error.EndOfStream;
+            got += n;
         }
     }
 };
@@ -351,13 +385,7 @@ test "POST /mcp returns the slot body" {
     m.out.done.set();
     thr.join();
     var buf: [512]u8 = undefined;
-    var got: usize = 0;
-    while (true) {
-        const k = try readSome(c, buf[got..]);
-        if (k == 0) break;
-        got += k;
-    }
-    const resp = buf[0..got];
+    const resp = try readResponse(c, &buf);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
     try std.testing.expect(std.mem.indexOf(u8, resp, "{\"elements\":[]}") != null);
 }
@@ -408,13 +436,7 @@ test "a JSON-RPC tool call reaches core while the app is up" {
     inner.join();
     outer.join();
     var buf: [1024]u8 = undefined;
-    var got: usize = 0;
-    while (got < buf.len) {
-        const k = try readSome(client, buf[got..]);
-        if (k == 0) break;
-        got += k;
-    }
-    const resp = buf[0..got];
+    const resp = try readResponse(client, &buf);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
     try std.testing.expect(std.mem.indexOf(u8, resp, "canvas not ready") != null);
 }
@@ -426,12 +448,48 @@ fn testRequest(n: *Net, req: []const u8, out: []u8) ![]const u8 {
     defer c.close(io());
     try writeAll(c, req);
     n.handleConn(try n.server.accept(io()));
+    return readResponse(c, out);
+}
+
+/// The largest buffer a test hands readResponse.
+const max_response = 8192;
+/// Test responses are a few KiB on loopback; more reads than this means the server is misbehaving.
+const max_response_reads = 64;
+
+/// Reads until the server closes the connection, which it does after every response.
+fn readResponse(c: netio.Stream, out: []u8) ![]const u8 {
+    assert(out.len > 0);
+    assert(out.len <= max_response);
     var got: usize = 0;
-    while (true) {
+    var reads: u32 = 0;
+    while (reads < max_response_reads) : (reads += 1) {
+        if (got == out.len) return error.ResponseTooLarge;
         const k = try readSome(c, out[got..]);
         if (k == 0) return out[0..got];
         got += k;
     }
+    return error.ResponseTooManyReads;
+}
+
+test "Content-Length accepts plain digits only" {
+    try std.testing.expectEqual(@as(?usize, 42), contentLength("POST / HTTP/1.1\r\nContent-Length: 42"));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("POST / HTTP/1.1\r\nContent-Length: +42"));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("POST / HTTP/1.1\r\nContent-Length: 4_2"));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("POST / HTTP/1.1\r\nContent-Length: "));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("POST / HTTP/1.1\r\nContent-Length: 99999999999999999999999"));
+    try std.testing.expectEqual(@as(?usize, null), contentLength("POST / HTTP/1.1\r\nHost: x"));
+}
+
+test "POST /mcp rejects a Content-Length above the body cap before reading the body" {
+    const gpa = std.testing.allocator;
+    var mb = core.Mailbox.init(gpa);
+    var n = try Net.listen(gpa, 0, &mb);
+    defer n.server.deinit(io());
+    n.port = n.server.socket.address.getPort();
+    var buf: [512]u8 = undefined;
+    var req: [256]u8 = undefined;
+    const big = try std.fmt.bufPrint(&req, "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: {d}\r\n\r\n", .{ n.port, max_body + 1 });
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, big, &buf), "HTTP/1.1 413"));
 }
 
 test "/logs requires the bearer token and returns both sessions" {
