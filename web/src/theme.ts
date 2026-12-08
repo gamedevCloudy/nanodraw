@@ -10,15 +10,50 @@ export const canvasBg = { light: "#ffffff", dark: "#121212" };
 export const readPref = (k: string): string | null => { try { return localStorage.getItem(k); } catch { return null; } };
 export const writePref = (k: string, v: string): void => { try { localStorage.setItem(k, v); } catch { /* not persisted */ } };
 
+export type ThemeMode = "system" | "light" | "dark";
+export type DrawStyle = "clean" | "hand";
+
 const KEY = "nanodraw.theme";
+const STYLE_KEY = "nanodraw.style";
+const GRID_KEY = "nanodraw.grid";
 const system = (): Theme => (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
 const saved = readPref(KEY);
-let theme: Theme = saved === "light" || saved === "dark" ? saved : system();
+let mode: ThemeMode = saved === "light" || saved === "dark" ? saved : "system";
+let theme: Theme = mode === "system" ? system() : mode;
 const subs = new Set<() => void>();
+const drawSubs = new Set<() => void>();
+const notify = () => subs.forEach((f) => f());
 export const getTheme = () => theme;
+export const getThemeMode = () => mode;
 export const subscribeTheme = (f: () => void) => (subs.add(f), () => { subs.delete(f); });
+export function setThemeMode(m: ThemeMode): void {
+  mode = m;
+  if (m === "system") { try { localStorage.removeItem(KEY); } catch { /* not persisted */ } }
+  else writePref(KEY, m);
+  theme = m === "system" ? system() : m;
+  notify();
+}
 export function toggleTheme(): void {
-  theme = theme === "dark" ? "light" : "dark";
-  writePref(KEY, theme);
-  subs.forEach((f) => f());
+  setThemeMode(theme === "dark" ? "light" : "dark");
+}
+
+try {
+  matchMedia("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+    if (mode !== "system") return;
+    theme = system();
+    notify();
+  });
+} catch { /* matchMedia missing */ }
+
+export const getDrawStyle = (): DrawStyle => (readPref(STYLE_KEY) === "hand" ? "hand" : "clean");
+export const getGrid = (): boolean => readPref(GRID_KEY) !== "0";
+export const subscribeDraw = (f: () => void) => (drawSubs.add(f), () => { drawSubs.delete(f); });
+const notifyDraw = () => drawSubs.forEach((f) => f());
+export function setDrawStyle(s: DrawStyle): void {
+  writePref(STYLE_KEY, s);
+  notifyDraw();
+}
+export function setGrid(on: boolean): void {
+  writePref(GRID_KEY, on ? "1" : "0");
+  notifyDraw();
 }
