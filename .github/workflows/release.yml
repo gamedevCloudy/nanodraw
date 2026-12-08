@@ -1,0 +1,32 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  dmg:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.5
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - name: Tag matches build.zig.zon
+        run: |
+          version=$(sed -n 's/^ *\.version = "\(.*\)",$/\1/p' build.zig.zon)
+          tag="${GITHUB_REF_NAME#v}"
+          test "$version" = "$tag"
+      - name: Package
+        run: ./scripts/package.sh
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            zig-out/Nanodraw-macos-arm64.dmg
+            zig-out/Nanodraw-macos-arm64.dmg.sha256

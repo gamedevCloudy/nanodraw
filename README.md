@@ -31,7 +31,7 @@ A client that only speaks stdio can still spawn the bridge. It does not open a s
 claude mcp add nanodraw -- /Applications/Nanodraw.app/Contents/MacOS/Nanodraw --mcp
 ```
 
-From a dev build the bridge is `zig-out/bin/nanodraw --mcp`. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot` (WebP), `save_scene`, `open_file`, `create_file`. The app has to be open for a tool to draw. `tools/list` on the stdio bridge still answers when the app is closed.
+From a dev build the bridge is `zig-out/bin/nanodraw --mcp`. Tools: `add_elements`, `apply_scene`, `get_scene`, `screenshot` (PNG), `save_scene`, `open_file`, `create_file`. The app has to be open for a tool to draw. `tools/list` on the stdio bridge still answers when the app is closed.
 
 ## Develop
 
@@ -43,6 +43,8 @@ zig build                         # builds the web bundle and the app
 ./scripts/bundle.sh               # zig-out/Nanodraw.app
 ./scripts/package.sh              # zig-out/Nanodraw-macos-arm64.dmg
 ```
+
+Pushing a tag `vX.Y.Z` that matches `build.zig.zon` runs `.github/workflows/release.yml` and attaches that dmg to the GitHub release. `brew upgrade --cask nanodraw` installs it from `gamedevCloudy/tools`.
 
 Drafts and history live in `~/Library/Application Support/nanodraw`.
 
