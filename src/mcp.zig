@@ -3,11 +3,25 @@
 const std = @import("std");
 const protocol = @import("protocol.zig");
 const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 const netio = std.Io.net;
 
 const call_timeout_ms: u32 = 15_000;
 const shot_timeout_ms: u32 = 30_000; // render + PNG encode of a large scene
 const max_body = 256 * 1024 * 1024;
+/// A request line can carry a whole scene, so it gets the same cap as a reply body.
+const max_line_bytes = max_body;
+/// Every byte of a line is one read, including dropped '\r' bytes and the closing '\n'.
+const max_line_reads = max_line_bytes + 1;
+/// The app's reply head is a status line and a few headers.
+const max_head_bytes = 64 * 1024;
+/// Each read adds at least one byte, so the head reaches its byte cap before the reads run out.
+const max_head_reads = max_head_bytes + 1;
+
+comptime {
+    // Content-Length is parsed into a u32, so every accepted length must fit one.
+    assert(max_body <= std.math.maxInt(u32));
+}
 
 const tools_json =
     "[{\"name\":\"add_elements\",\"description\":\"Append element skeletons. Each item needs type. A frame may omit children; they default to [] or to ids in this call whose frameId matches. create runs the Excalidraw converter, so a full element can be rewritten. Use open_file to load a file unchanged.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"elements\":{\"type\":\"array\",\"minItems\":1,\"items\":{\"type\":\"object\",\"required\":[\"type\"],\"properties\":{\"type\":{\"type\":\"string\"},\"id\":{\"type\":\"string\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"width\":{\"type\":\"number\"},\"height\":{\"type\":\"number\"},\"text\":{\"type\":\"string\"},\"frameId\":{\"type\":\"string\"},\"children\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}}}}},\"required\":[\"elements\"]}}," ++
@@ -47,8 +61,11 @@ pub fn handleHttp(gpa: Allocator, io: std.Io, port: u16, version: []const u8, bo
 }
 
 fn serve(gpa: Allocator, io: std.Io, port: u16, version: []const u8, timeout_ms: u32, in: *std.Io.Reader, out: *std.Io.Writer) !void {
+    // A session lasts until the client closes stdin, so this loop has no count cap.
+    // It stays live because every pass handles one line that readLine has already capped.
     while (try readLine(gpa, in)) |line| {
         defer gpa.free(line);
+        assert(line.len <= max_line_bytes);
         if (line.len == 0) continue;
         try onLine(gpa, io, port, version, timeout_ms, line, out);
     }
@@ -136,17 +153,24 @@ fn callTool(gpa: Allocator, io: std.Io, port: u16, timeout_ms: u32, params: ?std
     const name_v = obj.get("name") orelse return .{ .static = "missing tool name" };
     if (name_v != .string) return .{ .static = "missing tool name" };
     const tool = toolOf(name_v.string) orelse return .{ .static = "unknown tool" };
-    if (obj.get("arguments")) |a| {
+    // toolOf is a hand-written table, and the tool names on the wire must match the enum tags.
+    assert(std.mem.eql(u8, @tagName(tool), name_v.string));
+    const args = obj.get("arguments");
+    if (args) |a| {
         if (a != .object) return .{ .static = "arguments must be an object" };
         if (reject(tool, a.object)) |why| return .{ .static = why };
     } else if (tool == .add_elements) return .{ .static = "add_elements: elements must be a non-empty array" } else if (tool == .open_file or tool == .create_file) return .{ .static = "path required" };
 
     const added: usize = count: {
         if (tool != .add_elements) break :count 0;
-        const a = obj.get("arguments").?;
-        break :count a.object.get("elements").?.array.items.len;
+        const a = args.?;
+        assert(a == .object);
+        const els = a.object.get("elements").?;
+        assert(els == .array);
+        assert(els.array.items.len > 0);
+        break :count els.array.items.len;
     };
-    const body = try envelope(gpa, tool, obj.get("arguments"));
+    const body = try envelope(gpa, tool, args);
     defer gpa.free(body);
     const wait_ms: u32 = if (tool == .screenshot) shot_timeout_ms else timeout_ms;
     const reply = post(gpa, io, port, body, wait_ms) catch |e| return .{ .static = transportError(e) };
@@ -231,18 +255,29 @@ fn envelope(gpa: Allocator, tool: Tool, arguments: ?std.json.Value) ![]u8 {
 fn paramsJson(gpa: Allocator, tool: Tool, arguments: ?std.json.Value) ![]u8 {
     if (tool == .add_elements) {
         const args = arguments.?;
-        const els = try protocol.jsonBytes(gpa, args.object.get("elements").?);
+        assert(args == .object);
+        const els_v = args.object.get("elements").?;
+        assert(els_v == .array);
+        assert(els_v.array.items.len > 0);
+        const els = try protocol.jsonBytes(gpa, els_v);
         defer gpa.free(els);
         return std.fmt.allocPrint(gpa, "{{\"create\":{s}}}", .{els});
     }
     if (tool == .open_file or tool == .create_file) {
         const args = arguments.?;
-        const path = try protocol.jsonBytes(gpa, args.object.get("path").?);
+        assert(args == .object);
+        const path_v = args.object.get("path").?;
+        assert(path_v == .string);
+        assert(std.fs.path.isAbsolute(path_v.string));
+        const path = try protocol.jsonBytes(gpa, path_v);
         defer gpa.free(path);
         return std.fmt.allocPrint(gpa, "{{\"path\":{s}}}", .{path});
     }
     if (tool == .apply_scene) {
-        if (arguments) |a| return protocol.jsonBytes(gpa, a);
+        if (arguments) |a| {
+            assert(a == .object);
+            return protocol.jsonBytes(gpa, a);
+        }
         return gpa.dupe(u8, "{}");
     }
     return gpa.dupe(u8, "{}");
@@ -333,6 +368,7 @@ fn protocolVersion(params: ?std.json.Value) []const u8 {
 }
 
 fn replyImage(gpa: Allocator, out: *std.Io.Writer, id_json: []const u8, data: []const u8) !void {
+    assert(data.len > 0);
     const q = try protocol.quote(gpa, data);
     defer gpa.free(q);
     const result = try std.fmt.allocPrint(gpa, "{{\"content\":[{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":{s}}}],\"isError\":false}}", .{q});
@@ -350,6 +386,9 @@ fn replyTool(gpa: Allocator, out: *std.Io.Writer, id_json: []const u8, text: []c
 }
 
 fn writeResult(out: *std.Io.Writer, id_json: []const u8, result: []const u8) !void {
+    // An empty id or result would put invalid JSON on the wire.
+    assert(id_json.len > 0);
+    assert(result.len > 0);
     try out.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
     try out.writeAll(id_json);
     try out.writeAll(",\"result\":");
@@ -359,38 +398,46 @@ fn writeResult(out: *std.Io.Writer, id_json: []const u8, result: []const u8) !vo
 }
 
 fn writeRpcError(gpa: Allocator, out: *std.Io.Writer, id_json: []const u8, code: i32, msg: []const u8) !void {
+    assert(id_json.len > 0);
+    // Only codes from JSON-RPC's reserved range are sent from here.
+    assert(code >= -32768);
+    assert(code <= -32000);
     const q = try protocol.quote(gpa, msg);
     defer gpa.free(q);
-    var code_buf: [16]u8 = undefined;
-    const c = std.fmt.bufPrint(&code_buf, "{d}", .{code}) catch unreachable;
     try out.writeAll("{\"jsonrpc\":\"2.0\",\"id\":");
     try out.writeAll(id_json);
     try out.writeAll(",\"error\":{\"code\":");
-    try out.writeAll(c);
+    try out.print("{d}", .{code});
     try out.writeAll(",\"message\":");
     try out.writeAll(q);
     try out.writeAll("}}\n");
     try out.flush();
 }
 
+/// An oversized line ends the session, because skipping its unbounded rest would need an uncapped loop.
 fn readLine(gpa: Allocator, r: *std.Io.Reader) !?[]u8 {
     var list: std.ArrayList(u8) = .empty;
     errdefer list.deinit(gpa);
-    while (true) {
+    var reads: usize = 0;
+    while (reads < max_line_reads) : (reads += 1) {
+        // Dropped '\r' bytes are read but not kept, so the line never outgrows its reads.
+        assert(list.items.len <= reads);
+        assert(list.items.len <= max_line_bytes);
         const b = r.takeByte() catch |e| switch (e) {
             error.EndOfStream => {
                 if (list.items.len == 0) {
                     list.deinit(gpa);
                     return null;
                 }
-                break;
+                return try list.toOwnedSlice(gpa);
             },
             else => return e,
         };
-        if (b == '\n') break;
+        if (b == '\n') return try list.toOwnedSlice(gpa);
+        if (reads == max_line_bytes) break;
         if (b != '\r') try list.append(gpa, b);
     }
-    return try list.toOwnedSlice(gpa);
+    return error.LineTooLong;
 }
 
 fn post(gpa: Allocator, io: std.Io, port: u16, body: []const u8, timeout_ms: u32) PostError!Reply {
@@ -409,19 +456,23 @@ fn post(gpa: Allocator, io: std.Io, port: u16, body: []const u8, timeout_ms: u32
 
     var head_buf: std.ArrayList(u8) = .empty;
     defer head_buf.deinit(gpa);
-    while (std.mem.indexOf(u8, head_buf.items, "\r\n\r\n") == null) {
-        if (head_buf.items.len > 64 * 1024) return error.BadResponse;
+    var reads: usize = 0;
+    const split = while (reads < max_head_reads) : (reads += 1) {
+        assert(head_buf.items.len >= reads);
+        assert(head_buf.items.len <= max_head_bytes);
+        if (std.mem.indexOf(u8, head_buf.items, "\r\n\r\n")) |i| break i;
+        if (head_buf.items.len == max_head_bytes) return error.BadResponse;
         var tmp: [1024]u8 = undefined;
-        const n = readSome(io, stream, &tmp, timeout) catch |e| return e;
+        const room = @min(tmp.len, max_head_bytes - head_buf.items.len);
+        const n = try readSome(io, stream, tmp[0..room], timeout);
         if (n == 0) return error.Disconnected;
         head_buf.appendSlice(gpa, tmp[0..n]) catch return error.OutOfMemory;
-    }
-    const split = std.mem.indexOf(u8, head_buf.items, "\r\n\r\n").?;
+    } else return error.BadResponse;
     const header = head_buf.items[0..split];
     const rest = head_buf.items[split + 4 ..];
     const status = httpStatus(header) orelse return error.BadResponse;
     const len = contentLength(header) orelse return error.BadResponse;
-    if (len > max_body) return error.BadResponse;
+    assert(len <= max_body);
     const resp = gpa.alloc(u8, len) catch return error.OutOfMemory;
     errdefer gpa.free(resp);
     const ncopy = @min(rest.len, len);
@@ -444,13 +495,20 @@ fn httpStatus(header: []const u8) ?u16 {
     return std.fmt.parseInt(u16, rest[0..sp2], 10) catch null;
 }
 
-fn contentLength(header: []const u8) ?usize {
+/// The length comes from the peer, so anything above max_body is rejected before it can size an allocation.
+fn contentLength(header: []const u8) ?u32 {
+    assert(header.len <= max_head_bytes);
     var it = std.mem.splitSequence(u8, header, "\r\n");
     while (it.next()) |line| {
         const i = std.mem.indexOfScalar(u8, line, ':') orelse continue;
         if (!std.ascii.eqlIgnoreCase(line[0..i], "Content-Length")) continue;
         const v = std.mem.trim(u8, line[i + 1 ..], " \t");
-        return std.fmt.parseInt(usize, v, 10) catch null;
+        if (v.len == 0) return null;
+        // parseInt also accepts '+' and '_', and HTTP allows only digits here.
+        for (v) |c| if (!std.ascii.isDigit(c)) return null;
+        const len = std.fmt.parseInt(u64, v, 10) catch return null;
+        if (len > max_body) return null;
+        return @intCast(len);
     }
     return null;
 }
@@ -489,11 +547,17 @@ fn readSome(io: std.Io, stream: netio.Stream, dst: []u8, timeout: std.Io.Timeout
 }
 
 fn readExact(io: std.Io, stream: netio.Stream, dst: []u8, timeout: std.Io.Timeout) PostError!void {
+    assert(dst.len <= max_body);
+    // Each read returns at least one byte, so dst.len reads always fill dst.
+    const max_reads = dst.len;
     var got: usize = 0;
-    while (got < dst.len) {
+    var reads: usize = 0;
+    while (got < dst.len) : (reads += 1) {
+        assert(reads < max_reads);
         const n = try readSome(io, stream, dst[got..], timeout);
         if (n == 0) return error.Disconnected;
         got += n;
+        assert(got <= dst.len);
     }
 }
 
@@ -585,6 +649,29 @@ test "tools/call rejects bad input without connecting" {
         try std.testing.expect(std.mem.startsWith(u8, body, "{\"ok\":false"));
         try std.testing.expect(std.mem.indexOf(u8, body, "app not connected") == null);
     }
+}
+
+test "contentLength accepts only digits up to max_body" {
+    try std.testing.expectEqual(@as(?u32, 10), contentLength("HTTP/1.1 200 OK\r\ncontent-length: 10"));
+    try std.testing.expectEqual(@as(?u32, max_body), contentLength("HTTP/1.1 200 OK\r\nContent-Length: 268435456"));
+    try std.testing.expectEqual(@as(?u32, null), contentLength("HTTP/1.1 200 OK\r\nContent-Length: 268435457"));
+    try std.testing.expectEqual(@as(?u32, null), contentLength("HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999"));
+    try std.testing.expectEqual(@as(?u32, null), contentLength("HTTP/1.1 200 OK\r\nContent-Length: 1_0"));
+    try std.testing.expectEqual(@as(?u32, null), contentLength("HTTP/1.1 200 OK\r\nContent-Length: +5"));
+    try std.testing.expectEqual(@as(?u32, null), contentLength("HTTP/1.1 200 OK\r\nContent-Length: "));
+    try std.testing.expectEqual(@as(?u32, null), contentLength("HTTP/1.1 200 OK"));
+}
+
+test "readLine drops carriage returns and keeps a final unterminated line" {
+    const gpa = std.testing.allocator;
+    var r = std.Io.Reader.fixed("a\r\nb");
+    const first = (try readLine(gpa, &r)).?;
+    defer gpa.free(first);
+    try std.testing.expectEqualStrings("a", first);
+    const second = (try readLine(gpa, &r)).?;
+    defer gpa.free(second);
+    try std.testing.expectEqualStrings("b", second);
+    try std.testing.expectEqual(@as(?[]u8, null), try readLine(gpa, &r));
 }
 
 const Once = struct {
