@@ -1,12 +1,15 @@
-import { CaptureUpdateAction, exportToBlob, restore, serializeAsJSON } from "@excalidraw/excalidraw";
+import { CaptureUpdateAction, exportToBlob, FONT_FAMILY, restore, serializeAsJSON } from "@excalidraw/excalidraw";
 import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { bridge, type CanvasRequest } from "./generated/bridge";
 import { resolvePatch } from "./patch";
-import { getTheme } from "./theme";
+import { isViewportChange } from "./gestures";
+import { fitShot } from "./shot";
+import { getDrawStyle, getGrid, getTheme, subscribeDraw } from "./theme";
 
 type Snapshot = { readonly doc: number; readonly bytes: string; readonly count: number; readonly dirty: boolean };
 
 const SAVE_DEBOUNCE_MS = 700;
+const VIEWPORT_SAVE_DEBOUNCE_MS = 2000;
 const RETRY_MS = 5000;
 
 let api: ExcalidrawImperativeAPI | null = null;
@@ -40,15 +43,37 @@ export const uiOptions = { canvasActions: { loadScene: false, saveToActiveFile: 
 
 export function attach(a: ExcalidrawImperativeAPI): void {
   api = a;
+  applyDrawingPrefs();
   bridge.canvasReady();
 }
 
-export function onChange(): void {
+// New shapes only. Clean is Helvetica with straight lines; the grid follows the app setting.
+function applyDrawingPrefs(): void {
+  if (!api) return;
+  const clean = getDrawStyle() === "clean";
+  api.updateScene({
+    appState: {
+      currentItemFontFamily: clean ? FONT_FAMILY.Helvetica : FONT_FAMILY.Excalifont,
+      currentItemRoughness: clean ? 0 : 1,
+      gridModeEnabled: getGrid(),
+    },
+    captureUpdate: CaptureUpdateAction.NEVER,
+  });
+}
+subscribeDraw(applyDrawingPrefs);
+
+type Viewport = { elements: readonly unknown[]; files: object; scrollX: number; scrollY: number; zoom: number };
+let seen: Viewport | null = null;
+
+export function onChange(elements: readonly unknown[], appState: { scrollX: number; scrollY: number; zoom: { value: number } }, files: object): void {
+  const next: Viewport = { elements, files, scrollX: appState.scrollX, scrollY: appState.scrollY, zoom: appState.zoom.value };
+  const delay = isViewportChange(seen, next) ? VIEWPORT_SAVE_DEBOUNCE_MS : SAVE_DEBOUNCE_MS;
+  seen = next;
   clearTimeout(debounce);
   debounce = setTimeout(() => {
     const s = takeSnapshot();
     if (s?.dirty) putDoc(s).catch(() => {}); // failure already armed the retry
-  }, SAVE_DEBOUNCE_MS);
+  }, delay);
 }
 
 export function enqueue(req: CanvasRequest): void {
@@ -98,14 +123,6 @@ export async function copyLogs(): Promise<void> {
 
 const flushNow = () => { const s = takeSnapshot(); return s ? putDoc(s, true) : Promise.resolve(); };
 
-// Longest side of the bitmap stays inside 1920×1080. Scale is the canvas pixels per scene unit.
-function fit1080(width: number, height: number) {
-  const w = Math.max(width, 1);
-  const h = Math.max(height, 1);
-  const scale = Math.min(1920 / w, 1080 / h);
-  return { width: Math.max(1, Math.round(w * scale)), height: Math.max(1, Math.round(h * scale)), scale };
-}
-
 function bytesToBase64(bytes: Uint8Array): string {
   let bin = "";
   const step = 0x8000;
@@ -113,15 +130,18 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(bin);
 }
 
-async function sceneWebp(api: ExcalidrawImperativeAPI): Promise<string> {
+// PNG: WKWebView's canvas encoder rejects image/webp (toBlob returns null or image/png), and MCP clients drop WebP.
+async function scenePng(api: ExcalidrawImperativeAPI): Promise<string> {
+  const elements = api.getSceneElements();
+  if (elements.length === 0) throw new Error("scene is empty");
   const blob = await exportToBlob({
-    elements: api.getSceneElements(),
-    appState: { ...api.getAppState(), exportBackground: true },
+    elements,
+    appState: { ...api.getAppState(), exportBackground: true, exportWithDarkMode: getTheme() === "dark" },
     files: api.getFiles(),
-    mimeType: "image/webp",
-    getDimensions: fit1080,
+    mimeType: "image/png",
+    getDimensions: fitShot,
   });
-  if (blob.type && blob.type !== "image/webp") throw new Error(`screenshot mime ${blob.type}`);
+  if (blob.type && blob.type !== "image/png") throw new Error(`screenshot mime ${blob.type}`);
   return bytesToBase64(new Uint8Array(await blob.arrayBuffer()));
 }
 
@@ -154,7 +174,9 @@ async function load(id: number) {
     captureUpdate: CaptureUpdateAction.NEVER });
   api.addFiles(Object.values(data.files ?? {}));
   api.history.clear();
+  applyDrawingPrefs(); // file appState must not replace the app's tool defaults
   doc = id;
+  seen = null;
   clearTimeout(debounce);
   await new Promise((res) => setTimeout(res, 0)); // let React apply appState before we record the baseline
   lastSaved = takeSnapshot()!.bytes;
@@ -178,8 +200,8 @@ async function run({ request_id: rid, op }: CanvasRequest) {
     } else if ("get_scene" in op) {
       await putRpc(rid, serializeAsJSON(api.getSceneElements(), api.getAppState(), api.getFiles(), "local"));
     } else if ("screenshot" in op) {
-      const webp = await sceneWebp(api);
-      await putRpc(rid, JSON.stringify({ webp }));
+      const png = await scenePng(api);
+      await putRpc(rid, JSON.stringify({ png }));
     }
   } catch (e) {
     err = (e instanceof Error ? e.message : String(e)).slice(0, 1024);
