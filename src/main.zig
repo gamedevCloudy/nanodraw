@@ -106,6 +106,7 @@ fn dispatch(c: *core.Core) void {
     for (c.takeEffects()) |eff| switch (eff) {
         .canvas => |req| ui.sendCanvas(req),
         .view => |vm| ui.publish(vm),
+        .quit_unsaved => ui.askQuit(),
         .exit => {
             std.log.info("exit", .{});
             std.process.exit(0);

@@ -85,6 +85,8 @@ pub const Event = union(enum) {
 pub const Effect = union(enum) {
     canvas: CanvasRequest,
     view: view.ViewModel,
+    // The last save failed while quitting: ask before the edits are gone. The answer is `.quit` again or an exit.
+    quit_unsaved,
     exit,
 };
 
@@ -108,6 +110,7 @@ pub const Core = struct {
     launch_path: ?Path = null,
     err: ?UiError = null,
     quit_at: ?i64 = null,
+    save_failed: bool = false, // the newest write did not reach the disk
     next_id: u32 = 1,
     effects: std.ArrayList(Effect) = .empty,
 
@@ -295,6 +298,10 @@ pub const Core = struct {
             .quit => {
                 if (err) |e| {
                     log.warn("quit: flush failed: {s}", .{e});
+                    if (self.save_failed) {
+                        self.quit_at = null; // the user decides now, not the clock
+                        return self.push(.quit_unsaved);
+                    }
                 } else {
                     log.info("quit: flushed", .{});
                 }
@@ -648,6 +655,7 @@ pub const Core = struct {
         const written = self.store.write(d.*, bytes, count, nowSeconds()) catch |e| {
             log.warn("save {s} failed: {s}", .{ d.path orelse "(new draft)", @errorName(e) });
             const reason = saveReason(e);
+            self.save_failed = true;
             // A failed save-as names its target in the banner: the retry saves the old file, which
             // would clear a row error before anyone read it.
             const target = d.path;
@@ -663,6 +671,7 @@ pub const Core = struct {
             return .{ .failed = reason };
         };
         defer self.gpa.free(written);
+        self.save_failed = false;
         const path = try self.arena.allocator().dupe(u8, written);
         if (d.row != null and std.mem.eql(u8, d.row.?, path)) {
             log.debug("saved {s}: {d} elements, {d} bytes", .{ path, count, bytes.len });
@@ -865,6 +874,31 @@ test "core: a file from Finder waits for the canvas, then loads after the blank"
     try std.testing.expectEqual(@as(usize, 2), reqs.items.len);
     try std.testing.expectEqualStrings("/d/a.excalidraw", c.docs.get(reqs.items[1].op.load).?.path.?);
     try std.testing.expect(c.launch_path == null);
+}
+
+test "core: quitting after a failed save asks instead of exiting" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    c.handle(.canvas_ready);
+    _ = c.takeEffects();
+    c.handle(.{ .save_as = "/no-such-dir/x.excalidraw" });
+    var bytes = "{}".*;
+    var bad: Slot(WriteOutcome) = .{};
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 1, .out = &bad } });
+    try std.testing.expect(bad.value == .failed);
+    _ = c.takeEffects();
+    c.handle(.quit);
+    const rid = c.takeEffects()[0].canvas.request_id;
+    c.handle(.{ .canvas_reply = .{ .request_id = rid, .err = "save failed" } });
+    var asked = false;
+    for (c.takeEffects()) |e| {
+        try std.testing.expect(e != .exit);
+        if (e == .quit_unsaved) asked = true;
+    }
+    try std.testing.expect(asked);
+    try std.testing.expect(c.quit_at == null);
 }
 
 test "core: a failed save-as names its target, falls back, and survives the retry" {

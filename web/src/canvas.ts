@@ -5,7 +5,7 @@ import { resolvePatch } from "./patch";
 import { isViewportChange } from "./gestures";
 import { saveName } from "./native";
 import { fitShot } from "./shot";
-import { getDrawStyle, getGrid, getTheme, subscribeDraw } from "./theme";
+import { getDrawStyle, getGrid, getTheme, setGrid, subscribeDraw } from "./theme";
 
 type Snapshot = { readonly doc: number; readonly bytes: string; readonly count: number; readonly dirty: boolean };
 
@@ -152,6 +152,7 @@ async function scenePng(api: ExcalidrawImperativeAPI): Promise<string> {
 }
 
 addEventListener("keydown", (e) => {
+  if ((e.metaKey || e.ctrlKey) && e.code === "Quote" && !e.shiftKey && !e.altKey) { e.preventDefault(); e.stopImmediatePropagation(); setGrid(!getGrid()); return; } // Excalidraw's own toggle would leave Settings out of step
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
     if (e.shiftKey) { e.stopImmediatePropagation(); bridge.saveAsRequested(saveName(document.title)); return; } // capture: Excalidraw's own save-as must not also run
@@ -161,6 +162,14 @@ addEventListener("keydown", (e) => {
       () => api?.setToast({ message: "Couldn't save. Trying again…", duration: 2000 }),
     );
   }
+}, true);
+
+// Excalidraw would swap a dropped drawing into the open file, and autosave would then overwrite that file.
+addEventListener("drop", (e) => {
+  if (![...(e.dataTransfer?.files ?? [])].some((f) => /\.(excalidraw|excalidraw\.md|json)$/i.test(f.name))) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  api?.setToast({ message: "To open a drawing, use Open file", duration: 3000 });
 }, true);
 
 const getRpc = async (rid: number) => {

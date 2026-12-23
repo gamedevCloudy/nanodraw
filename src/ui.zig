@@ -206,6 +206,23 @@ pub fn sendCanvas(req: protocol.CanvasRequest) void {
     if (canvas) |c| CanvasEvent.emit(c, w);
 }
 
+/// Any thread. The last save failed while quitting; the dialog runs on the main thread.
+pub fn askQuit() void {
+    nanoui.App.onMain(null, askQuitMain);
+}
+
+fn askQuitMain(_: ?*anyopaque) callconv(.c) void {
+    const r = nanoui.dialog.message(.{
+        .title = "Your last changes aren't saved",
+        .detail = "Nanodraw couldn't save the open drawing. Check that its folder still exists and that the disk isn't full, then try again.",
+        .kind = .warning,
+        .buttons = &.{ "Try again", "Quit without saving" },
+    });
+    if (r.button == 0) return mailbox.post(.quit);
+    std.log.warn("quit without saving", .{});
+    std.process.exit(0);
+}
+
 /// Pre-window fatal error (bind failure).
 pub fn fatal(msg: []const u8) void {
     _ = nanoui.dialog.message(.{ .title = "Nanodraw", .detail = msg, .kind = .critical });
