@@ -358,11 +358,24 @@ pub const Store = struct {
         assert(std.fs.path.isAbsolute(to));
         if (std.mem.eql(u8, from, to)) return;
         if (std.Io.Dir.openFileAbsolute(io(), to, .{})) |f| {
-            f.close(io());
-            return error.PathAlreadyExists;
+            defer f.close(io());
+            // A case-only rename on a case-insensitive disk opens the source itself; same dir, so the inode decides.
+            const src = try std.Io.Dir.openFileAbsolute(io(), from, .{});
+            defer src.close(io());
+            if ((try f.stat(io())).inode != (try src.stat(io())).inode) return error.PathAlreadyExists;
         } else |err| if (err != error.FileNotFound) return err;
         try std.Io.Dir.renameAbsolute(from, to, io());
         errdefer std.Io.Dir.renameAbsolute(to, from, io()) catch {};
+
+        try self.exec("BEGIN");
+        errdefer self.exec("ROLLBACK") catch {};
+
+        // A stale row for the destination (its file is gone) would break the UNIQUE path.
+        const del = try self.prepare("DELETE FROM files WHERE path = ?1");
+        defer _ = c.sqlite3_finalize(del);
+
+        try bindText(del, 1, to);
+        try stepDone(del);
 
         const st = try self.prepare("UPDATE files SET path = ?1 WHERE path = ?2");
         defer _ = c.sqlite3_finalize(st);
@@ -370,6 +383,7 @@ pub const Store = struct {
         try bindText(st, 1, to);
         try bindText(st, 2, from);
         try stepDone(st);
+        try self.exec("COMMIT");
     }
 };
 
@@ -734,6 +748,22 @@ test "store: repath moves the file and refuses to replace" {
     defer gpa.free(other);
 
     try std.testing.expectError(error.PathAlreadyExists, t.store.repath(other, renamed));
+
+    // A stale history row at the destination must not block the move.
+    const ghost = try t.path("ghost.excalidraw");
+    defer gpa.free(ghost);
+
+    const g = try t.store.write(.{ .path = ghost, .row = null }, "{}", 0, 100);
+    defer gpa.free(g);
+
+    try std.Io.Dir.deleteFileAbsolute(io(), ghost);
+    try t.store.repath(renamed, ghost);
+
+    // A case-only rename is allowed (a plain rename on a case-sensitive disk).
+    const upper = try t.path("GHOST.excalidraw");
+    defer gpa.free(upper);
+
+    try t.store.repath(ghost, upper);
 }
 
 // sameDirName accepts a bare name with the same extension and rejects traversal or a changed extension.

@@ -241,7 +241,7 @@ pub const Core = struct {
     }
 
     fn submitFailed(self: *Core, e: anyerror) void {
-        self.setErr(null, if (e == error.Busy) "busy" else "out of memory") catch {};
+        self.setErr(null, if (e == error.Busy) "Still busy, try again in a moment." else "Not enough memory to do that.") catch {};
         self.publish() catch {};
     }
 
@@ -280,7 +280,8 @@ pub const Core = struct {
                 }
                 self.push(.exit);
             },
-            .user => if (err) |m| try self.setErr(null, m),
+            // canvasReply words the banner, since only it knows which file failed.
+            .user => if (err) |m| log.warn("canvas call failed: {s}", .{m}),
             .mcp => |slot| {
                 const outcome = self.mcpOutcome(&pending, err);
                 switch (outcome) {
@@ -344,7 +345,7 @@ pub const Core = struct {
                 if (!self.canvas_ready) return self.notReady();
                 try self.saveAs(p);
             },
-            .rename => |r| self.renameTo(r.path, r.name) catch |e| self.renameFailed(e),
+            .rename => |r| self.renameTo(r.path, r.name) catch |e| self.renameFailed(r.path, e),
             .quit => self.quit(),
             .canvas_ready => try self.canvasReady(),
             .canvas_reply => |r| {
@@ -409,13 +410,16 @@ pub const Core = struct {
         };
     }
 
-    fn renameFailed(self: *Core, e: anyerror) void {
-        const msg: []const u8 = switch (e) {
-            error.BadName => "rename: use a file name, not a path",
-            error.PathAlreadyExists => "a file with that name already exists",
-            error.FileNotFound => "that file is no longer there",
-            else => "couldn't rename the file",
+    fn renameFailed(self: *Core, from: []const u8, e: anyerror) void {
+        log.warn("rename {s} failed: {s}", .{ from, @errorName(e) });
+        const why: []const u8 = switch (e) {
+            error.BadName => "use a file name, not a path.",
+            error.PathAlreadyExists => "a file with that name already exists.",
+            error.FileNotFound => "it was moved or deleted.",
+            else => "something went wrong.",
         };
+        var buf: [std.fs.max_path_bytes + 64]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Couldn't rename {s}: {s}", .{ std.fs.path.basename(from), why }) catch "Couldn't rename the file.";
         self.setErr(null, msg) catch {};
         self.publish() catch {};
     }
@@ -453,13 +457,29 @@ pub const Core = struct {
         };
         try self.route(p, r.err);
         // The canvas error does not say which file failed, so the banner names it.
-        if (r.err) |m| if (p.op == .load) if (self.docs.get(p.op.load).?.path) |path| {
-            const a = self.arena.allocator();
-            const name = std.fs.path.basename(path);
-            const msg = try std.fmt.allocPrint(a, "Couldn't open {s}: {s}", .{ name, m });
-            try self.setErr(null, msg);
+        if (r.err) |m| if (p.origin == .user) switch (p.op) {
+            .load => |id| {
+                const path = self.docs.get(id).?.path;
+                const name = if (path) |x| std.fs.path.basename(x) else "a new file";
+                try self.bannerFor("open", name, m);
+            },
+            .flush => |id| {
+                // writeDoc already reported a failed write and put the path back, so a leftover
+                // save-as path means the canvas never wrote.
+                const d = self.docs.getPtr(id).?;
+                if (d.path) |path| if (d.row == null or !std.mem.eql(u8, d.row.?, path)) {
+                    d.path = d.row;
+                    try self.bannerFor("save", std.fs.path.basename(path), m);
+                };
+            },
+            else => {},
         };
         try self.publish();
+    }
+
+    fn bannerFor(self: *Core, verb: []const u8, name: []const u8, why: []const u8) !void {
+        const a = self.arena.allocator();
+        try self.setErr(null, try std.fmt.allocPrint(a, "Couldn't {s} {s}: {s}", .{ verb, name, why }));
     }
 
     fn docSource(self: *Core, id: DocId) DocSource {
@@ -584,7 +604,7 @@ pub const Core = struct {
     }
 
     fn notReady(self: *Core) !void {
-        try self.setErr(null, "canvas not ready");
+        try self.setErr(null, "The canvas is still loading, try again in a moment.");
         try self.publish();
     }
 
@@ -596,11 +616,21 @@ pub const Core = struct {
         // A doc with a row but no path would save to a fresh draft and orphan its row.
         if (d.row != null) assert(d.path != null);
         const written = self.store.write(d.*, bytes, count, nowSeconds()) catch |e| {
-            log.err("save {s} failed: {s}", .{ d.path orelse "(new draft)", @errorName(e) });
+            log.warn("save {s} failed: {s}", .{ d.path orelse "(new draft)", @errorName(e) });
+            const reason = saveReason(e);
+            // A failed save-as names its target in the banner: the retry saves the old file, which
+            // would clear a row error before anyone read it.
+            const target = d.path;
+            const save_as = target != null and (d.row == null or !std.mem.eql(u8, d.row.?, target.?));
             d.path = d.row;
-            try self.setErr(d.row, @errorName(e));
+            if (save_as) {
+                try self.bannerFor("save", std.fs.path.basename(target.?), reason);
+            } else {
+                const a = self.arena.allocator();
+                try self.setErr(d.row, try std.fmt.allocPrint(a, "Couldn't save: {s}", .{reason}));
+            }
             try self.publish();
-            return .{ .failed = @errorName(e) };
+            return .{ .failed = reason };
         };
         defer self.gpa.free(written);
         const path = try self.arena.allocator().dupe(u8, written);
@@ -622,6 +652,20 @@ pub const Core = struct {
         return .ok;
     }
 };
+
+/// Plain-language reason for a failed write, as a sentence fragment; the raw name stays in the log.
+fn saveReason(e: anyerror) []const u8 {
+    return switch (e) {
+        error.AccessDenied, error.PermissionDenied => "permission denied.",
+        error.NoSpaceLeft, error.DiskQuota => "the disk is full.",
+        error.FileNotFound => "the folder is missing.",
+        error.SceneTooLarge => "the drawing is too large.",
+        error.BadMarkdown => "the file isn't a readable Excalidraw note.",
+        error.ReadOnlyFileSystem => "the disk is read-only.",
+        error.EmptyScene => "the canvas sent an empty drawing.",
+        else => "something went wrong.",
+    };
+}
 
 pub const Mailbox = struct {
     gpa: Allocator,
@@ -760,6 +804,32 @@ test "core: ready -> new_file -> write -> sidebar row; failed load keeps active"
     try std.testing.expectEqual(before, c.active);
 }
 
+test "core: a failed save-as names its target, falls back, and survives the retry" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    c.handle(.canvas_ready);
+    _ = c.takeEffects();
+    var w: Slot(WriteOutcome) = .{};
+    var bytes = "{}".*;
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 0, .out = &w } });
+    try std.testing.expect(w.value == .ok);
+    const old = c.docs.get(c.active).?.path.?;
+
+    c.handle(.{ .save_as = "/no-such-dir/x.excalidraw" });
+    var bad: Slot(WriteOutcome) = .{};
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 0, .out = &bad } });
+    try std.testing.expect(bad.value == .failed);
+    try std.testing.expect(std.mem.startsWith(u8, c.err.?.msg, "Couldn't save x.excalidraw: "));
+    try std.testing.expectEqualStrings(old, c.docs.get(c.active).?.path.?);
+
+    var again: Slot(WriteOutcome) = .{};
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 0, .out = &again } });
+    try std.testing.expect(again.value == .ok);
+    try std.testing.expect(c.err != null);
+}
+
 test "core: rename moves the open file and rejects a path" {
     var f: Fixture = undefined;
     try f.init();
@@ -785,7 +855,7 @@ test "core: rename moves the open file and rejects a path" {
     _ = c.takeEffects();
 
     c.handle(.{ .rename = .{ .path = src, .name = "../x.excalidraw" } });
-    try std.testing.expectEqualStrings("rename: use a file name, not a path", c.err.?.msg);
+    try std.testing.expectEqualStrings("Couldn't rename Untitled-1.excalidraw: use a file name, not a path.", c.err.?.msg);
     _ = c.takeEffects();
 
     c.handle(.{ .rename = .{ .path = src, .name = "Named.excalidraw" } });
