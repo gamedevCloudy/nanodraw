@@ -5,6 +5,8 @@ export function renameName(path: string, label: string, input: string): { name: 
   const t = input.trim();
   if (!t) return { error: "Enter a name" };
   if (t.includes("/") || t.includes("\\")) return { error: "Names can't contain / or \\" };
-  return t === stem ? null : { name: t.endsWith(suffix) ? t : t + suffix };
+  const name = t.endsWith(suffix) ? t : t + suffix;
+  if (new TextEncoder().encode(name).length > 240) return { error: "That name is too long" }; // store.zig's limit, in bytes
+  return t === stem ? null : { name };
 }
 export const stemOf = (path: string, label: string) => { const s = path.endsWith(".excalidraw.md") ? ".excalidraw.md" : path.slice(path.lastIndexOf(".")); return label.endsWith(s) ? label.slice(0, -s.length) : label; };

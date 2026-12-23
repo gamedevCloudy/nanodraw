@@ -10,4 +10,5 @@ test("renameName", () => {
   expect(renameName(p, "a.excalidraw", "  ")).toHaveProperty("error");
   expect(renameName(p, "a.excalidraw", "x/y")).toHaveProperty("error");
   expect(renameName(p, "a.excalidraw", "x\\y")).toHaveProperty("error");
+  expect(renameName(p, "a.excalidraw", "é".repeat(120))).toHaveProperty("error");
 });

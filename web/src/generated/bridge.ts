@@ -13,11 +13,19 @@ export interface Bridge {
   openFile(): void;
   openPath(path: string): void;
   renameFile(path: string, name: string): void;
-  copyLogs(): void;
+  copyLogs(): Promise<void>;
   onCanvasRequest(cb: (r: CanvasRequest) => void): void;
   canvasReply(r: CanvasReply): void;
   canvasReady(): void;
-  saveAsRequested(): void;
+  saveAsRequested(name: string): void;
+  /** Native save dialog for the bytes just PUT to /xfer/save. Resolves when the user finished or cancelled. */
+  saveFile(name: string): Promise<void>;
+  /** Native open dialog; resolves to the picked file's name, "" on cancel. The bytes come from GET /xfer/pick. */
+  pickFile(exts: string[]): Promise<string>;
+  /** Default browser or mail app; Zig refuses anything but http, https and mailto. */
+  openUrl(url: string): Promise<void>;
+  /** A native message for a failure the page cannot show itself. */
+  notify(detail: string): void;
 }
 
 interface CanvasWire { request_id: number; op: "load" | "flush" | "apply" | "get_scene" | "screenshot"; doc?: number | null }
@@ -41,12 +49,16 @@ export const bridge: Bridge = {
   onCanvasRequest: (cb) => { nanoui?.on("canvasRequest", (p) => cb(unwire(p as CanvasWire))); },
   canvasReply: (r) => fire("canvasReply", r),
   canvasReady: () => fire("canvasReady"),
-  saveAsRequested: () => fire("saveAsRequested"),
+  saveAsRequested: (name) => fire("saveAsRequested", name),
+  saveFile: async (name) => { await nanoui?.call("Bridge.saveFile", name); },
+  pickFile: async (exts) => String(await nanoui?.call("Bridge.pickFile", exts.join(",")) ?? ""),
+  openUrl: async (url) => { await nanoui?.call("Bridge.openUrl", url); },
+  notify: (d) => fire("notify", d),
   onViewModel: (cb) => { nanoui?.on("viewModel", (p) => cb(p as ViewModel)); },
-  setTitle: (t) => nanoui?.window.setTitle(t),
+  setTitle: (t) => { document.title = t; nanoui?.window.setTitle(t); }, // the native title does not reach document.title, which Save as… reads
   newFile: () => fire("newFile"),
   openFile: () => fire("openFile"),
   openPath: (p) => fire("openPath", p),
   renameFile: (p, name) => fire("renameFile", p, name),
-  copyLogs: () => fire("copyLogs"),
+  copyLogs: async () => { await nanoui?.call("Bridge.copyLogs"); },
 };

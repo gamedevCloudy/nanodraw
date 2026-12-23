@@ -40,6 +40,7 @@ Needs Zig 0.17 and Bun (the webview bundle). See `SRS.md` and `DESIGN.md`.
 ```sh
 zig build test                    # Zig tests
 zig build                         # builds the web bundle and the app
+./scripts/smoke.sh                # end-to-end check of the built app, hidden window
 ./scripts/bundle.sh               # zig-out/Nanodraw.app
 ./scripts/package.sh              # zig-out/Nanodraw-macos-arm64.dmg
 ```

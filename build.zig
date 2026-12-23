@@ -48,7 +48,7 @@ pub fn build(b: *std.Build) void {
     const stub = b.addWriteFiles().add("assets.zig", "pub const File = struct { path: []const u8, data: []const u8 };\npub const files = [_]File{};\n");
     const stub_assets = b.createModule(.{ .root_source_file = stub });
     const test_step = b.step("test", "Run unit tests");
-    for ([_][]const u8{ "protocol", "store", "view", "core", "net", "log", "mcp" }) |name| {
+    for ([_][]const u8{ "protocol", "store", "view", "core", "net", "log", "mcp", "transfer" }) |name| {
         const m = b.createModule(.{
             .root_source_file = b.path(b.fmt("src/{s}.zig", .{name})),
             .target = target,

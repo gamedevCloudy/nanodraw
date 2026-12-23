@@ -70,7 +70,7 @@ export function Sidebar() {
   const pendRef = useRef<string | null>(null), pendT = useRef<number | undefined>(undefined), want = useRef<string | null>(null), lastActive = useRef<string | null>(null);
   const [pend, setPend] = useState<string | null>(null); // path (or "new") clicked and awaiting the next viewModel
   const settle = () => { clearTimeout(pendT.current); pendRef.current = null; setPend(null); };
-  const begin = (k: string) => { if (pendRef.current) return false; pendRef.current = k; setPend(k); pendT.current = window.setTimeout(settle, 3000); return true; }; // timeout: a lost reply must not wedge the list
+  const begin = (k: string) => { if (pendRef.current === k) return false; clearTimeout(pendT.current); pendRef.current = k; setPend(k); pendT.current = window.setTimeout(settle, 3000); return true; }; // timeout: a lost reply must not wedge the list
   useEffect(() => bridge.onViewModel((v) => { settle(); setVm(v); bridge.setTitle(v.title); if (!v.banner) setDismissed(null); }), []);
   useEffect(() => { // after a rename the row's path changes: refocus it once it shows up; keep the active row visible
     const a = aside.current; if (!a) return;
@@ -95,6 +95,7 @@ export function Sidebar() {
   const [ctx, setCtx] = useState<Ctx | null>(null);
   const [renaming, setRenaming] = useState<{ path: string; label: string } | null>(null);
   const aside = useRef<HTMLElement>(null);
+  const [cursor, setCursor] = useState<string | null>(null); // the one row Tab stops at; arrows move it
   const closeMenus = useCallback(() => { setAppMenu(null); setCtx(null); }, []);
   useEffect(() => {
     if (!appMenu && !ctx) return;
@@ -110,6 +111,8 @@ export function Sidebar() {
     else if (refocus) setTimeout(() => aside.current?.querySelector<HTMLElement>(`[data-open="${CSS.escape(p ?? "")}"]`)?.focus());
   };
   const off = !vm?.enabled;
+  const all = vm?.sections.flatMap((s) => s.rows) ?? [];
+  const stop = (all.find((r) => r.path === cursor) ?? all.find((r) => r.active) ?? all[0])?.path;
   const banner = vm?.banner && vm.banner !== dismissed ? vm.banner : null;
   const problem = banner ?? (st.s === "failed" ? "Couldn't save. Retrying." : null);
   const vars = { "--bg": C.bg, "--border": C.border, "--text": C.text, "--muted": C.muted, "--row": C.row, "--rowText": C.rowText, "--btn": C.btn, "--accent": C.accent, "--accentText": C.accentText, "--err": C.err } as React.CSSProperties;
@@ -150,9 +153,9 @@ export function Sidebar() {
           <div key={s.header}>
             <h2 className="sb-h">{s.header}</h2>
             {s.rows.map((r) => (
-              <div key={r.path} className={"sb-row" + (r.active || pend === r.path ? " on" : "")}>
+              <div key={r.path} onFocus={() => setCursor(r.path)} className={"sb-row" + (r.active || pend === r.path ? " on" : "")}>
                 {renaming?.path === r.path ? <RenameInput path={r.path} label={r.label} done={endRename} /> : <>
-                <button className="sb-open" data-open={r.path} title={r.path} aria-label={r.label} aria-current={r.active ? "true" : undefined} aria-busy={pend === r.path || undefined} disabled={off}
+                <button className="sb-open" tabIndex={r.path === stop ? 0 : -1} data-open={r.path} title={r.path} aria-label={r.label} aria-current={r.active ? "true" : undefined} aria-busy={pend === r.path || undefined} disabled={off}
                   onClick={(e) => { if (r.active || begin(r.path)) bridge.openPath(r.path); if (e.detail) focusCanvas(); }}
                   onKeyDown={(e) => { if (e.key === "F2") { e.preventDefault(); startRename(r.path, r.label); } }}
                   onContextMenu={(e) => { e.preventDefault(); if (off) return; setAppMenu(null); setCtx({ x: e.clientX, y: e.clientY, path: r.path, label: r.label, opener: e.currentTarget }); }}>
@@ -160,7 +163,7 @@ export function Sidebar() {
                   <div style={{ fontSize: 11, color: C.muted }}>{when(r.opened_at)}</div>
                   {r.err && <div style={{ fontSize: 11, color: C.err }}>{r.err}</div>}
                 </button>
-                <button className="sb-i sb-more" aria-label={`Actions for ${r.label}`} aria-haspopup="menu" disabled={off} onPointerDown={(e) => e.stopPropagation()}
+                <button className="sb-i sb-more" tabIndex={r.path === stop ? 0 : -1} aria-label={`Actions for ${r.label}`} aria-haspopup="menu" disabled={off} onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setAppMenu(null); setCtx({ x: b.left, y: b.bottom + 2, path: r.path, label: r.label, opener: e.currentTarget }); }}>
                   <svg {...svg}><circle cx="3" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="13" cy="8" r="0.8" fill="currentColor" stroke="none" /></svg>
                 </button></>}
@@ -170,7 +173,7 @@ export function Sidebar() {
         ))}
       </div>
       {banner && <div role="alert" style={{ flex: "none", color: C.err, fontSize: 12 }}>
-        <div style={{ overflowWrap: "anywhere" }}>{banner}</div>
+        <div style={{ overflowWrap: "anywhere", maxHeight: 96, overflowY: "auto" }}>{banner}</div>
         <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
           <button className="sb-i warn" onClick={() => copyLogs()} style={{ textDecoration: "underline", padding: "2px 6px" }}>Copy logs</button>
           <button className="sb-i warn" aria-label="Dismiss" title="Dismiss" onClick={() => setDismissed(banner)}><svg {...svg}><path d="M4 4l8 8M12 4l-8 8" /></svg></button>

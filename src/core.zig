@@ -457,13 +457,13 @@ pub const Core = struct {
         };
         try self.route(p, r.err);
         // The canvas error does not say which file failed, so the banner names it.
-        if (r.err) |m| if (p.origin == .user) switch (p.op) {
+        if (r.err) |m| switch (p.op) {
             .load => |id| {
                 const path = self.docs.get(id).?.path;
                 const name = if (path) |x| std.fs.path.basename(x) else "a new file";
                 try self.bannerFor("open", name, m);
             },
-            .flush => |id| {
+            .flush => |id| if (p.origin == .user) {
                 // writeDoc already reported a failed write and put the path back, so a leftover
                 // save-as path means the canvas never wrote.
                 const d = self.docs.getPtr(id).?;
@@ -613,6 +613,8 @@ pub const Core = struct {
             log.warn("write for unknown doc {d}", .{id});
             return .unknown_doc;
         };
+        // The quit flush is forced; an untouched blank canvas must not leave an empty draft behind.
+        if (self.quit_at != null and d.path == null and count == 0) return .ok;
         // A doc with a row but no path would save to a fresh draft and orphan its row.
         if (d.row != null) assert(d.path != null);
         const written = self.store.write(d.*, bytes, count, nowSeconds()) catch |e| {
@@ -802,6 +804,24 @@ test "core: ready -> new_file -> write -> sidebar row; failed load keeps active"
     // A second reply for the same request is ignored, since the first one consumed it.
     c.handle(.{ .canvas_reply = .{ .request_id = r2.items[0].request_id, .err = null } });
     try std.testing.expectEqual(before, c.active);
+}
+
+test "core: quitting an untouched blank canvas leaves no draft, a drawn one is saved" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    c.handle(.canvas_ready);
+    c.handle(.quit);
+    _ = c.takeEffects();
+    var bytes = "{}".*;
+    var w: Slot(WriteOutcome) = .{};
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 0, .out = &w } });
+    try std.testing.expect(w.value == .ok);
+    try std.testing.expect(c.docs.get(c.active).?.path == null);
+    var drawn: Slot(WriteOutcome) = .{};
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 1, .out = &drawn } });
+    try std.testing.expect(c.docs.get(c.active).?.path != null);
 }
 
 test "core: a failed save-as names its target, falls back, and survives the retry" {

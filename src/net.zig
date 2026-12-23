@@ -8,6 +8,7 @@ const store = @import("store.zig");
 const assets = @import("assets");
 const applog = @import("log.zig");
 const mcp = @import("mcp.zig");
+const transfer = @import("transfer.zig");
 
 const log = std.log.scoped(.net);
 const netio = std.Io.net;
@@ -85,6 +86,10 @@ pub const Net = struct {
 
         if (!self.hostOk(head)) return respond(r.stream, 403, "text/plain", "bad host");
         if (std.mem.eql(u8, path, "/mcp")) return self.mcpPost(r, head, method);
+        if (std.mem.eql(u8, path, "/xfer/save") or std.mem.eql(u8, path, "/xfer/pick")) {
+            if (!self.authOk(head)) return respond(r.stream, 403, "text/plain", "forbidden");
+            return self.xfer(r, head, method, path);
+        }
         if (std.mem.startsWith(u8, path, "/doc/") or std.mem.startsWith(u8, path, "/rpc/")) {
             if (!self.authOk(head)) return respond(r.stream, 403, "text/plain", "forbidden");
             return self.data(r, head, method, path);
@@ -120,6 +125,33 @@ pub const Net = struct {
         return std.mem.startsWith(u8, a, pre) and std.mem.eql(u8, a[pre.len..], &self.token);
     }
 
+    /// PUT /xfer/save stashes the page's file bytes for the save dialog; GET /xfer/pick serves the file the user just
+    /// chose, once. No path ever comes from the request.
+    fn xfer(self: *Net, r: *Reader, head: []const u8, method: []const u8, path: []const u8) !void {
+        const s = r.stream;
+        if (path[6] == 'p') {
+            if (!std.mem.eql(u8, method, "GET")) return respond(s, 405, "text/plain", "method not allowed");
+            const p = transfer.takePick() orelse return respond(s, 404, "text/plain", "nothing picked");
+            defer self.gpa.free(p);
+            const bytes = std.Io.Dir.cwd().readFileAlloc(io(), p, self.gpa, .limited(max_body)) catch |e| {
+                log.warn("pick read: {s}", .{@errorName(e)});
+                return respond(s, 404, "text/plain", unreadableMsg(e));
+            };
+            defer self.gpa.free(bytes);
+            return respond(s, 200, "application/octet-stream", bytes);
+        }
+        if (!std.mem.eql(u8, method, "PUT")) return respond(s, 405, "text/plain", "method not allowed");
+        const len = contentLength(head) orelse return respond(s, 411, "text/plain", "length required");
+        if (len > max_body) return respond(s, 413, "text/plain", "too large");
+        const body = try self.gpa.alloc(u8, len);
+        r.readExact(body) catch |e| {
+            self.gpa.free(body);
+            return e;
+        };
+        transfer.stashSave(self.gpa, body); // ownership passes
+        return respond(s, 204, "text/plain", "");
+    }
+
     fn data(self: *Net, r: *Reader, head: []const u8, method: []const u8, path: []const u8) !void {
         const s = r.stream;
         // request routes only "/doc/" and "/rpc/" here; a shorter path would index past the end.
@@ -137,7 +169,7 @@ pub const Net = struct {
                     .file => |p| {
                         const bytes = store.Store.readDrawing(self.gpa, p) catch |e| {
                             log.warn("read {s}: {s}", .{ p, @errorName(e) });
-                            return respond(s, 404, "text/plain", "unreadable");
+                            return respond(s, 404, "text/plain", unreadableMsg(e));
                         };
                         defer self.gpa.free(bytes);
                         return respond(s, 200, "application/json", bytes);
@@ -220,6 +252,14 @@ pub const Net = struct {
         }
     }
 };
+
+fn unreadableMsg(e: anyerror) []const u8 {
+    return switch (e) {
+        error.FileNotFound => "the file was moved or deleted",
+        error.AccessDenied, error.PermissionDenied => "you don't have permission to read it",
+        else => "the file couldn't be read",
+    };
+}
 
 fn header(head: []const u8, name: []const u8) ?[]const u8 {
     var it = std.mem.splitSequence(u8, head, "\r\n");
@@ -514,4 +554,35 @@ test "/logs requires the bearer token and returns both sessions" {
     const resp = try testRequest(&n, ok, &buf);
     try std.testing.expect(std.mem.startsWith(u8, resp, "HTTP/1.1 200"));
     try std.testing.expect(std.mem.indexOf(u8, resp, "===== previous session (app.prev.log) =====\n(none)\n===== current session (app.log) =====\n") != null);
+}
+
+test "/xfer needs the token, save is stashed, pick is one-shot" {
+    const gpa = std.heap.smp_allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "p.png", .data = "PNGDATA" });
+    const file = try std.fs.path.join(gpa, &.{ root, "p.png" });
+    defer gpa.free(file);
+    var mb = core.Mailbox.init(gpa);
+    var n = try Net.listen(gpa, 0, &mb);
+    defer n.server.deinit(io());
+    n.port = n.server.socket.address.getPort();
+    var buf: [1024]u8 = undefined;
+    var req: [256]u8 = undefined;
+    const anon = try std.fmt.bufPrint(&req, "GET /xfer/pick HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{n.port});
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, anon, &buf), "HTTP/1.1 403"));
+    const get = try std.fmt.bufPrint(&req, "GET /xfer/pick HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Nanodraw: 1\r\nAuthorization: Bearer {s}\r\n\r\n", .{ n.port, n.token });
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, get, &buf), "HTTP/1.1 404"));
+    _ = try transfer.stashPick(gpa, file);
+    const ok = try testRequest(&n, get, &buf);
+    try std.testing.expect(std.mem.startsWith(u8, ok, "HTTP/1.1 200"));
+    try std.testing.expect(std.mem.endsWith(u8, ok, "PNGDATA"));
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, get, &buf), "HTTP/1.1 404"));
+    const put = try std.fmt.bufPrint(&req, "PUT /xfer/save HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Nanodraw: 1\r\nAuthorization: Bearer {s}\r\nContent-Length: 3\r\n\r\nabc", .{ n.port, n.token });
+    try std.testing.expect(std.mem.startsWith(u8, try testRequest(&n, put, &buf), "HTTP/1.1 204"));
+    const saved = transfer.takeSave().?;
+    defer gpa.free(saved);
+    try std.testing.expectEqualStrings("abc", saved);
 }

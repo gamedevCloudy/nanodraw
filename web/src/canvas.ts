@@ -3,6 +3,7 @@ import type { ExcalidrawImperativeAPI } from "@excalidraw/excalidraw/types";
 import { bridge, type CanvasRequest } from "./generated/bridge";
 import { resolvePatch } from "./patch";
 import { isViewportChange } from "./gestures";
+import { saveName } from "./native";
 import { fitShot } from "./shot";
 import { getDrawStyle, getGrid, getTheme, subscribeDraw } from "./theme";
 
@@ -84,7 +85,8 @@ export function enqueue(req: CanvasRequest): void {
 function takeSnapshot(): Snapshot | null {
   if (!api || doc === null) return null;
   const elements = api.getSceneElements();
-  const bytes = serializeAsJSON(elements, api.getAppState(), api.getFiles(), "local");
+  // The grid is an app preference (applyDrawingPrefs re-applies it on load), so keep it out of the file and out of dirty checks.
+  const bytes = serializeAsJSON(elements, { ...api.getAppState(), gridModeEnabled: false }, api.getFiles(), "local");
   return { doc, bytes, count: elements.length, dirty: bytes !== lastSaved };
 }
 
@@ -112,13 +114,17 @@ function putDoc(s: Snapshot, force = false): Promise<void> {
 // await (the click's user activation is spent); then Zig reads the logs and writes the clipboard natively.
 export async function copyLogs(): Promise<void> {
   try {
-    const r = await call("/logs");
-    if (!r.ok) throw new Error(`logs: ${r.status}`);
-    await navigator.clipboard.writeText(await r.text());
+    try {
+      const r = await call("/logs");
+      if (!r.ok) throw new Error(`logs: ${r.status}`);
+      await navigator.clipboard.writeText(await r.text());
+    } catch {
+      await bridge.copyLogs();
+    }
+    api?.setToast({ message: "Logs copied", duration: 2000 });
   } catch {
-    bridge.copyLogs();
+    api?.setToast({ message: "Couldn't copy logs", duration: 2000 });
   }
-  api?.setToast({ message: "Logs copied", duration: 2000 });
 }
 
 const flushNow = () => { const s = takeSnapshot(); return s ? putDoc(s, true) : Promise.resolve(); };
@@ -148,9 +154,13 @@ async function scenePng(api: ExcalidrawImperativeAPI): Promise<string> {
 addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
-    flushNow().catch(() => {});
+    if (e.shiftKey) { e.stopImmediatePropagation(); bridge.saveAsRequested(saveName(document.title)); return; } // capture: Excalidraw's own save-as must not also run
+    flushNow().then(
+      () => api?.setToast({ message: "Saved", duration: 2000 }),
+      () => api?.setToast({ message: "Couldn't save. Trying again…", duration: 2000 }),
+    );
   }
-});
+}, true);
 
 const getRpc = async (rid: number) => {
   const r = await call(`/rpc/${rid}`);
@@ -165,11 +175,16 @@ const putRpc = async (rid: number, body: string) => {
 async function load(id: number) {
   if (!api) throw new Error("canvas not attached");
   const r = await call(`/doc/${id}`);
-  if (!r.ok) throw new Error(`load ${id}: ${r.status}`);
   const text = await r.text();
-  const data = restore(text.trim() ? JSON.parse(text) : null, null, null);
+  if (!r.ok) throw new Error(text.trim() || "the file couldn't be read");
+  let json: unknown = null;
+  try { json = text.trim() ? JSON.parse(text) : null; } catch { /* reported below */ }
+  if (text.trim() && !(json && Array.isArray((json as { elements?: unknown }).elements))) throw new Error("this isn't a valid Excalidraw drawing");
+  const data = restore(json as Parameters<typeof restore>[0], null, null);
   const s = takeSnapshot(); // flush the previous doc before the swap; a failure aborts the load
-  if (s?.dirty) await putDoc(s);
+  if (s?.dirty) {
+    try { await putDoc(s); } catch { throw new Error("the current drawing couldn't be saved, so it stayed open"); }
+  }
   api.updateScene({ elements: data.elements, appState: { ...data.appState, theme: getTheme() }, // files carry their own theme; the app theme wins
     captureUpdate: CaptureUpdateAction.NEVER });
   api.addFiles(Object.values(data.files ?? {}));
@@ -178,8 +193,11 @@ async function load(id: number) {
   doc = id;
   seen = null;
   clearTimeout(debounce);
+  clearTimeout(retry); // a retry armed for the previous doc must not outlive it
+  if (data.elements.length) api.scrollToContent(data.elements, { fitToViewport: true, maxZoom: 1, animate: false }); // the file keeps no scroll
   await new Promise((res) => setTimeout(res, 0)); // let React apply appState before we record the baseline
   lastSaved = takeSnapshot()!.bytes;
+  setStatus({ s: "idle" });
 }
 
 async function run({ request_id: rid, op }: CanvasRequest) {

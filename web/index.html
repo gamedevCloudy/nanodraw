@@ -5,7 +5,8 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Nanodraw</title>
     <link rel="icon" type="image/svg+xml" href="/src/assets/logo.svg" />
-    <style>html,body,#root{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;background:#ffffff}@media (prefers-color-scheme:dark){html,body,#root{background:#121212}}</style>
+    <style>html,body,#root{margin:0;height:100%;overflow:hidden;overscroll-behavior:none;background:#ffffff}@media (prefers-color-scheme:dark){html,body,#root{background:#121212}}html[data-t=dark],html[data-t=dark] body,html[data-t=dark] #root{background:#121212}html[data-t=light],html[data-t=light] body,html[data-t=light] #root{background:#ffffff}</style>
+    <script>try{var t=localStorage.getItem("nanodraw.theme");if(t==="light"||t==="dark")document.documentElement.dataset.t=t}catch(e){}</script>
   </head>
   <body>
     <div id="root"></div>
