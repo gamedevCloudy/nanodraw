@@ -155,6 +155,7 @@ addEventListener("keydown", (e) => {
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s") {
     e.preventDefault();
     if (e.shiftKey) { e.stopImmediatePropagation(); bridge.saveAsRequested(saveName(document.title)); return; } // capture: Excalidraw's own save-as must not also run
+    if (doc === null) return; // nothing loaded, so nothing to claim as saved
     flushNow().then(
       () => api?.setToast({ message: "Saved", duration: 2000 }),
       () => api?.setToast({ message: "Couldn't save. Trying again…", duration: 2000 }),
@@ -195,7 +196,8 @@ async function load(id: number) {
   clearTimeout(debounce);
   clearTimeout(retry); // a retry armed for the previous doc must not outlive it
   if (data.elements.length) api.scrollToContent(data.elements, { fitToViewport: true, maxZoom: 1, animate: false }); // the file keeps no scroll
-  await new Promise((res) => setTimeout(res, 0)); // let React apply appState before we record the baseline
+  // Let React apply appState before we record the baseline. Not setTimeout: WebKit stretches timers to 1s in a hidden window.
+  await new Promise((res) => { const c = new MessageChannel(); c.port1.onmessage = res; c.port2.postMessage(0); });
   lastSaved = takeSnapshot()!.bytes;
   setStatus({ s: "idle" });
 }

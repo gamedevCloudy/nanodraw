@@ -200,30 +200,35 @@ pub const Store = struct {
         }
 
         var rc = c.sqlite3_step(st);
-        while (rc == c.SQLITE_ROW) : (rc = c.sqlite3_step(st)) {
-            if (out.items.len >= history_rows_max) return error.HistoryTooLong;
-
-            // The db file is outside our control, so every column is range-checked before it becomes a FileRecord.
-            const id = std.math.cast(u64, c.sqlite3_column_int64(st, 0)) orelse return error.HistoryCorrupt;
-            const element_count = std.math.cast(u32, c.sqlite3_column_int64(st, 3)) orelse return error.HistoryCorrupt;
-            // Text before bytes is the order sqlite documents for a length that matches the pointer.
-            const text = c.sqlite3_column_text(st, 1) orelse return error.Sqlite;
-            const path_size = std.math.cast(u32, c.sqlite3_column_bytes(st, 1)) orelse return error.HistoryCorrupt;
-            if (path_size > path_size_max) return error.HistoryCorrupt;
-            if (!std.fs.path.isAbsolute(text[0..path_size])) return error.HistoryCorrupt;
-
-            const path = try gpa.dupe(u8, text[0..path_size]);
+        // Newest first, so stopping at the cap keeps the newest rows.
+        while (rc == c.SQLITE_ROW and out.items.len < history_rows_max) : (rc = c.sqlite3_step(st)) {
+            // A bad row is skipped, so one corrupt entry cannot hide the whole history.
+            const row = readRow(st) catch |e| switch (e) {
+                error.HistoryCorrupt => {
+                    log.warn("history: skipped a corrupt row", .{});
+                    continue;
+                },
+                else => return e,
+            };
+            const path = try gpa.dupe(u8, row.path);
             errdefer gpa.free(path);
-
-            try out.append(gpa, .{
-                .id = id,
-                .path = path,
-                .opened_at = c.sqlite3_column_int64(st, 2),
-                .element_count = element_count,
-            });
+            try out.append(gpa, .{ .id = row.id, .path = path, .opened_at = row.opened_at, .element_count = row.element_count });
         }
-        if (rc != c.SQLITE_DONE) return error.Sqlite;
+        if (rc == c.SQLITE_ROW) log.warn("history: showing the newest {d} rows only", .{history_rows_max});
+        if (rc != c.SQLITE_DONE and rc != c.SQLITE_ROW) return error.Sqlite;
         return out.toOwnedSlice(gpa);
+    }
+
+    /// The db file is outside our control, so every column is range-checked before it becomes a FileRecord. `path` borrows from `st`.
+    fn readRow(st: *c.sqlite3_stmt) !FileRecord {
+        const id = std.math.cast(u64, c.sqlite3_column_int64(st, 0)) orelse return error.HistoryCorrupt;
+        const element_count = std.math.cast(u32, c.sqlite3_column_int64(st, 3)) orelse return error.HistoryCorrupt;
+        // Text before bytes is the order sqlite documents for a length that matches the pointer.
+        const text = c.sqlite3_column_text(st, 1) orelse return error.Sqlite;
+        const path_size = std.math.cast(u32, c.sqlite3_column_bytes(st, 1)) orelse return error.HistoryCorrupt;
+        if (path_size > path_size_max) return error.HistoryCorrupt;
+        if (!std.fs.path.isAbsolute(text[0..path_size])) return error.HistoryCorrupt;
+        return .{ .id = id, .path = text[0..path_size], .opened_at = c.sqlite3_column_int64(st, 2), .element_count = element_count };
     }
 
     pub fn freeList(gpa: Allocator, rows: []FileRecord) void {
@@ -336,9 +341,14 @@ pub const Store = struct {
         }
     }
 
+    // The test runner fails on any err log; tests that provoke sqlite errors on purpose need them as warnings.
+    fn sqliteLog(comptime fmt: []const u8, args: anytype) void {
+        if (@import("builtin").is_test) log.warn(fmt, args) else log.err(fmt, args);
+    }
+
     fn exec(self: *Store, sql: [:0]const u8) !void {
         if (c.sqlite3_exec(self.db, sql.ptr, null, null, null) != c.SQLITE_OK) {
-            log.err("sqlite: {s}", .{c.sqlite3_errmsg(self.db)});
+            sqliteLog("sqlite: {s}", .{c.sqlite3_errmsg(self.db)});
             return error.Sqlite;
         }
     }
@@ -346,7 +356,7 @@ pub const Store = struct {
     fn prepare(self: *Store, sql: [:0]const u8) !*c.sqlite3_stmt {
         var st: ?*c.sqlite3_stmt = null;
         if (c.sqlite3_prepare_v2(self.db, sql.ptr, -1, &st, null) != c.SQLITE_OK) {
-            log.err("sqlite prepare: {s}", .{c.sqlite3_errmsg(self.db)});
+            sqliteLog("sqlite prepare: {s}", .{c.sqlite3_errmsg(self.db)});
             return error.Sqlite;
         }
         return st.?;
@@ -794,15 +804,46 @@ test "store: write refuses an empty scene and keeps the old file" {
 }
 
 // History rows come from disk, so a row that breaks the FileRecord contract is an error and not a panic.
-test "store: list rejects corrupt history rows" {
+test "store: list skips corrupt history rows" {
     const gpa = std.testing.allocator;
     var t = try TestStore.init();
     defer t.deinit();
 
     try t.store.exec("INSERT INTO files(path, opened_at, element_count) VALUES('/a.excalidraw', 0, -1)");
-    try std.testing.expectError(error.HistoryCorrupt, t.store.list(gpa));
-    try t.store.exec("UPDATE files SET element_count = 0, path = 'relative.excalidraw'");
-    try std.testing.expectError(error.HistoryCorrupt, t.store.list(gpa));
+    try t.store.exec("INSERT INTO files(path, opened_at, element_count) VALUES('relative.excalidraw', 1, 0)");
+    try t.store.exec("INSERT INTO files(path, opened_at, element_count) VALUES('/ok.excalidraw', 2, 3)");
+    const rows = try t.store.list(gpa);
+    defer Store.freeList(gpa, rows);
+    try std.testing.expectEqual(@as(usize, 1), rows.len);
+    try std.testing.expectEqualStrings("/ok.excalidraw", rows[0].path);
+}
+
+test "store: list over the row cap returns the newest rows" {
+    const gpa = std.testing.allocator;
+    var t = try TestStore.init();
+    defer t.deinit();
+
+    try t.store.exec("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100001) INSERT INTO files(path, opened_at, element_count) SELECT '/f' || i, i, 0 FROM n");
+    const rows = try t.store.list(gpa);
+    defer Store.freeList(gpa, rows);
+    try std.testing.expectEqual(@as(usize, history_rows_max), rows.len);
+    try std.testing.expectEqualStrings("/f100001", rows[0].path);
+}
+
+test "store: list fails when the table is gone, and open rejects a non-database file" {
+    const gpa = std.testing.allocator;
+    var t = try TestStore.init();
+    defer t.deinit();
+
+    try t.store.exec("DROP TABLE files");
+    try std.testing.expectError(error.Sqlite, t.store.list(gpa));
+
+    var bad = std.testing.tmpDir(.{});
+    defer bad.cleanup();
+    try bad.dir.writeFile(std.testing.io, .{ .sub_path = "history.db", .data = "this is not a database, just text, padded out well past one hundred bytes so sqlite reads a header and rejects it." });
+    const root = try bad.dir.realPathFileAlloc(std.testing.io, ".", gpa);
+    defer gpa.free(root);
+    try std.testing.expect(std.meta.isError(Store.open(gpa, root)));
 }
 
 // The stored schema version is range-checked, so a negative or future version fails the open cleanly.

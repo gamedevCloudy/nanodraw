@@ -41,7 +41,10 @@ const Bridge = struct {
     }
 
     pub fn saveAsRequested(_: *Bridge, name: []const u8) void {
-        const p = nanoui.dialog.save(gpa, .{ .name = name, .extensions = &.{"excalidraw"} }) catch return orelse return;
+        const p = nanoui.dialog.save(gpa, .{ .name = name, .extensions = &.{"excalidraw"} }) catch |e| {
+            std.log.err("save dialog: {s}", .{@errorName(e)});
+            return;
+        } orelse return;
         mailbox.post(.{ .save_as = p });
     }
 
@@ -50,7 +53,10 @@ const Bridge = struct {
     }
 
     pub fn openFile(_: *Bridge) void {
-        const paths = nanoui.dialog.open(gpa, .{ .extensions = &.{ "excalidraw", "json", "md" } }) catch return orelse return;
+        const paths = nanoui.dialog.open(gpa, .{ .extensions = &.{ "excalidraw", "json", "md" } }) catch |e| {
+            std.log.err("open dialog: {s}", .{@errorName(e)});
+            return;
+        } orelse return;
         defer gpa.free(paths);
         if (paths.len > 0) mailbox.post(.{ .open = .{ .path = paths[0], .via = .picker } }); // path now belongs to the mailbox
     }
@@ -74,7 +80,7 @@ const Bridge = struct {
         defer gpa.free(bytes);
         const ext = std.fs.path.extension(name);
         const exts: []const []const u8 = if (ext.len > 1) &.{ext[1..]} else &.{};
-        const p = (nanoui.dialog.save(gpa, .{ .name = name, .extensions = exts }) catch return error.DialogFailed) orelse return;
+        const p = (nanoui.dialog.save(gpa, .{ .name = name, .extensions = exts }) catch |e| return dialogFailed(e)) orelse return;
         defer gpa.free(p);
         transfer.writeFile(p, bytes) catch |e| {
             std.log.warn("export {s}: {s}", .{ p, @errorName(e) });
@@ -93,7 +99,7 @@ const Bridge = struct {
             list[n] = e;
             n += 1;
         }
-        const paths = (nanoui.dialog.open(gpa, .{ .extensions = list[0..n] }) catch return error.DialogFailed) orelse return "";
+        const paths = (nanoui.dialog.open(gpa, .{ .extensions = list[0..n] }) catch |e| return dialogFailed(e)) orelse return "";
         defer nanoui.dialog.freePaths(gpa, paths);
         if (paths.len == 0) return "";
         return std.fs.path.basename(try transfer.stashPick(gpa, paths[0])); // the stash outlives the reply's encoding
@@ -120,6 +126,10 @@ const Bridge = struct {
         std.log.info("logs copied (native clipboard)", .{});
     }
 };
+fn dialogFailed(e: anyerror) error{DialogFailed} {
+    std.log.err("dialog: {s}", .{@errorName(e)});
+    return error.DialogFailed;
+}
 var bridge: Bridge = .{};
 
 /// Creates the app and the one window. Main thread, before the core/net threads emit anything.

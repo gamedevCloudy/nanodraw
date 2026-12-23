@@ -118,7 +118,7 @@ export function Sidebar() {
   const all = vm?.sections.flatMap((s) => s.rows) ?? [];
   const stop = (all.find((r) => r.path === cursor) ?? all.find((r) => r.active) ?? all[0])?.path;
   const banner = vm?.banner && vm.banner !== dismissed ? vm.banner : null;
-  const problem = banner ?? (st.s === "failed" ? "Couldn't save. Retrying." : null);
+  const problem = banner ?? (st.s === "failed" ? "Couldn't save. Trying again…" : null);
   const vars = { "--bg": C.bg, "--border": C.border, "--text": C.text, "--muted": C.muted, "--row": C.row, "--rowText": C.rowText, "--btn": C.btn, "--accent": C.accent, "--accentText": C.accentText, "--err": C.err } as React.CSSProperties;
   const startRename = (path: string, label: string) => { if (off) return; closeMenus(); setRenaming({ path, label }); };
   // Excalidraw has window-level shortcuts; keep plain keys typed in the sidebar away from the canvas. Cmd/Ctrl pass through.
@@ -185,7 +185,7 @@ export function Sidebar() {
       </div>}
       <div role="status" style={{ flex: "none", minHeight: 16, fontSize: 11, color: st.s === "failed" ? C.err : C.muted }}>
         {pulse && <span style={{ color: C.accent, marginRight: 6 }}>Agent edited</span>}
-        {st.s === "failed" ? "Couldn't save · retrying" : <span aria-hidden="true">{st.s === "saving" ? "Saving…" : st.s === "saved" ? `Saved · ${ago(st.at / 1000)}` : ""}</span>}
+        {st.s === "failed" ? "Couldn't save · trying again…" : <span aria-hidden="true">{st.s === "saving" ? "Saving…" : st.s === "saved" ? `Saved · ${ago(st.at / 1000)}` : ""}</span>}
       </div>
       </>}
       {collapsed && <>

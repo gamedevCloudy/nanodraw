@@ -143,7 +143,19 @@ pub const Core = struct {
         defer self.assertInvariants();
         self.begin();
         // shortcut: OOM may leak an event's payload.
-        self.handleInner(ev) catch |e| log.err("handle failed: {s}", .{@errorName(e)});
+        self.handleInner(ev) catch |e| {
+            log.err("handle failed: {s}", .{@errorName(e)});
+            const what = switch (ev) {
+                .new_file => "create a new file",
+                .open => "open that file",
+                .save_as => "save that file",
+                else => return,
+            };
+            // Out of memory may fail this too; the log line above is then all there is.
+            const msg = std.fmt.allocPrint(self.arena.allocator(), "Couldn't {s}. Try again, and if it keeps failing, restart Nanodraw.", .{what}) catch return;
+            self.setErr(null, msg) catch return;
+            self.publish() catch {};
+        };
     }
 
     pub fn tick(self: *Core, now_ms: i64) void {
@@ -241,16 +253,22 @@ pub const Core = struct {
     }
 
     fn submitFailed(self: *Core, e: anyerror) void {
-        self.setErr(null, if (e == error.Busy) "Still busy, try again in a moment." else "Not enough memory to do that.") catch {};
+        self.setErr(null, if (e == error.Busy) "Still busy. Try again in a moment." else "Not enough memory to do that.") catch {};
         self.publish() catch {};
     }
 
     fn publish(self: *Core) !void {
         assert(!self.taken);
         const a = self.view_arenas[self.vi].allocator();
-        const rows = try self.store.list(a);
         const active = self.docs.get(self.active).?;
-        const vm = try view.build(a, rows, active, self.err, self.canvas_ready, nowSeconds());
+        var err = self.err;
+        const rows = self.store.list(a) catch |e| blk: {
+            // An unreadable history must not freeze the sidebar: show no rows and say so.
+            log.err("history list failed: {s}", .{@errorName(e)});
+            if (err == null) err = .{ .row = null, .msg = "Couldn't read the file history. Your drawings are safe." };
+            break :blk &[_]store_mod.FileRecord{};
+        };
+        const vm = try view.build(a, rows, active, err, self.canvas_ready, nowSeconds());
         try self.effects.append(self.gpa, .{ .view = vm });
     }
 
@@ -604,7 +622,7 @@ pub const Core = struct {
     }
 
     fn notReady(self: *Core) !void {
-        try self.setErr(null, "The canvas is still loading, try again in a moment.");
+        try self.setErr(null, "The canvas is still loading. Try again in a moment.");
         try self.publish();
     }
 
