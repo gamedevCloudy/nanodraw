@@ -181,8 +181,8 @@ async function load(id: number) {
   try { json = text.trim() ? JSON.parse(text) : null; } catch { /* reported below */ }
   if (text.trim() && !(json && Array.isArray((json as { elements?: unknown }).elements))) throw new Error("this isn't a valid Excalidraw drawing");
   const data = restore(json as Parameters<typeof restore>[0], null, null);
-  const s = takeSnapshot(); // flush the previous doc before the swap; a failure aborts the load
-  if (s?.dirty) {
+  // Flush the previous doc before the swap; a failure aborts the load. Repeat, since the user can draw during the PUT.
+  for (let s = takeSnapshot(); s?.dirty; s = takeSnapshot()) {
     try { await putDoc(s); } catch { throw new Error("the current drawing couldn't be saved, so it stayed open"); }
   }
   api.updateScene({ elements: data.elements, appState: { ...data.appState, theme: getTheme() }, // files carry their own theme; the app theme wins

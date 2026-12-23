@@ -19,6 +19,7 @@
 .sb-row:hover { background: var(--hover); }
 .sb-row.on:hover { background: var(--row); }
 .sb-open { flex: 1; min-width: 0; display: block; text-align: left; border: 0; border-radius: 6px; padding: 6px 8px; background: none; color: inherit; }
+.sb .sb-open:focus-visible { outline-offset: -2px; } /* the list scrolls, so an outer ring is clipped */
 .sb-open:active { background: var(--press); }
 .sb-lbl { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
 .sb-more { margin: 4px 4px 0 0; opacity: 0; color: inherit; }

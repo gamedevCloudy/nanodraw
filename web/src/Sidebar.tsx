@@ -45,7 +45,11 @@ function RenameInput({ path, label, done }: { path: string; label: string; done:
   const commit = (v: string, refocus: boolean) => {
     if (sent.current) return;
     const r = renameName(path, label, v);
-    if (r && "error" in r) return setErr(r.error);
+    if (r && "error" in r) {
+      if (refocus) return setErr(r.error);
+      sent.current = true; // clicking away from a bad name drops it, or the field would never close
+      return done(false);
+    }
     sent.current = true;
     if (r) bridge.renameFile(path, r.name);
     done(refocus, r?.name);
@@ -57,7 +61,7 @@ function RenameInput({ path, label, done }: { path: string; label: string; done:
           onBlur={(e) => commit(e.currentTarget.value, false)}
           onKeyDown={(e) => { e.stopPropagation(); if (e.nativeEvent.isComposing) return; if (e.key === "Enter") commit(e.currentTarget.value, true); else if (e.key === "Escape") { sent.current = true; done(true); } }}
           onKeyUp={(e) => e.stopPropagation()} />
-        <span style={{ color: "var(--muted)", fontSize: 11 }}>{suffix}</span>
+        <span style={{ color: "var(--muted)", fontSize: 11, flex: "none", whiteSpace: "nowrap" }}>{suffix}</span>
       </div>
       {err && <div role="alert" style={{ color: "var(--err)", fontSize: 11, marginTop: 2 }}>{err}</div>}
     </div>
@@ -134,10 +138,10 @@ export function Sidebar() {
       <div style={{ display: "flex", flexDirection: collapsed ? "column" : "row", alignItems: "center", gap: 6, color: C.muted, fontSize: 14, fontWeight: 600 }}>
         <img src={logo} width={20} height={20} alt="" style={{ filter: theme === "dark" ? "invert(0.9)" : "none" }} />
         {!collapsed && <span style={{ flex: 1 }}>Nanodraw</span>}
-        <button className="sb-i" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls={appMenu ? "sb-settings" : undefined} aria-expanded={!!appMenu} onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setAppMenu(appMenu ? null : { x: r.left, y: r.bottom + 4, opener: e.currentTarget }); setCtx(null); }}>
+        <button className="sb-i" aria-label="Settings" title="Settings" aria-haspopup="dialog" aria-controls={appMenu ? "sb-settings" : undefined} aria-expanded={!!appMenu} onPointerDown={(e) => e.stopPropagation()} onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setAppMenu(appMenu ? null : { x: collapsed ? r.right + 4 : r.left, y: collapsed ? r.top : r.bottom + 4, opener: e.currentTarget }); setCtx(null); }}>
           <svg {...svg}><circle cx="3" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="13" cy="8" r="0.8" fill="currentColor" stroke="none" /></svg>
         </button>
-        <button className="sb-i" aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} onClick={() => setC(!collapsed)}>
+        <button className="sb-i" aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"} title={collapsed ? "Expand sidebar" : "Collapse sidebar"} onClick={() => setC(!collapsed)}>
           <svg {...svg}><path d={collapsed ? "M6 3l5 5-5 5" : "M10 3L5 8l5 5"} /></svg>
         </button>
       </div>
@@ -186,7 +190,7 @@ export function Sidebar() {
       </>}
       {collapsed && <>
         <div style={{ flex: 1 }} />
-        {problem && <button className="sb-i warn" aria-label={`${problem} Expand sidebar for details.`} title={problem} onClick={() => setC(false)} style={{ alignSelf: "center" }}>
+        {problem && <button className="sb-i warn" aria-label={`${problem} Expand sidebar for details.`} title={problem} onClick={() => { setC(false); setTimeout(() => aside.current?.querySelector<HTMLElement>('[aria-label="Collapse sidebar"]')?.focus()); }} style={{ alignSelf: "center" }}>
           <svg {...svg}><path d="M8 2L1.5 13.5h13z" /><path d="M8 6.5v3.2M8 11.8v.1" /></svg>
         </button>}
       </>}
@@ -208,7 +212,7 @@ function AppMenu({ x, y, opener, onClose, mode, style, grid }: { x: number; y: n
       <div style={{ fontSize: 11, color: "var(--muted)" }}>New shapes</div>
       <div role="group" aria-label="New shapes" style={{ display: "flex", gap: 4 }}>{styles.map((s) => <button key={s} className="sb-b seg" aria-pressed={style === s} onClick={() => setDrawStyle(s)}>{s === "hand" ? "Hand-drawn" : "Clean"}</button>)}</div>
       <label style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 13 }}>
-        <input type="checkbox" checked={grid} onChange={(e) => setGrid(e.target.checked)} /> Grid
+        <input type="checkbox" style={{ accentColor: "var(--accent)" }} checked={grid} onChange={(e) => setGrid(e.target.checked)} /> Grid
       </label>
     </Pop>
   );
