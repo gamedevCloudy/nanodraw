@@ -64,7 +64,7 @@ pub fn Slot(comptime T: type) type {
 }
 pub const DocSource = union(enum) { unknown, blank, file: Path };
 pub const WriteOutcome = union(enum) { ok, unknown_doc, failed: []const u8 };
-pub const OpenVia = enum { sidebar, picker, mcp };
+pub const OpenVia = enum { sidebar, picker, finder, mcp };
 pub const Event = union(enum) {
     // Posted by ui.zig from the menus, the sidebar, and window close.
     new_file,
@@ -104,6 +104,8 @@ pub const Core = struct {
     active: DocId = 0,
     pending: std.AutoArrayHashMapUnmanaged(RequestId, Pending) = .empty,
     canvas_ready: bool = false,
+    // A file Finder launched the app with, held until the canvas can load it. Lives in `arena`.
+    launch_path: ?Path = null,
     err: ?UiError = null,
     quit_at: ?i64 = null,
     next_id: u32 = 1,
@@ -356,6 +358,10 @@ pub const Core = struct {
                 try self.newFile();
             },
             .open => |o| {
+                if (!self.canvas_ready and o.via == .finder) {
+                    self.launch_path = try self.arena.allocator().dupe(u8, o.path);
+                    return;
+                }
                 if (!self.canvas_ready) return self.notReady();
                 try self.openFile(o.path, o.via);
             },
@@ -459,6 +465,10 @@ pub const Core = struct {
         self.err = null;
         const load: CanvasOp = .{ .load = self.active };
         _ = self.submit(load, .user, null) catch |e| return self.submitFailed(e);
+        if (self.launch_path) |p| {
+            self.launch_path = null;
+            try self.openFile(p, .finder);
+        }
         try self.publish();
     }
 
@@ -840,6 +850,21 @@ test "core: quitting an untouched blank canvas leaves no draft, a drawn one is s
     var drawn: Slot(WriteOutcome) = .{};
     c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 1, .out = &drawn } });
     try std.testing.expect(c.docs.get(c.active).?.path != null);
+}
+
+test "core: a file from Finder waits for the canvas, then loads after the blank" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    c.handle(.{ .open = .{ .path = "/d/a.excalidraw", .via = .finder } });
+    try std.testing.expect(c.err == null);
+    c.handle(.canvas_ready);
+    var reqs = try f.canvasReqs();
+    defer reqs.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 2), reqs.items.len);
+    try std.testing.expectEqualStrings("/d/a.excalidraw", c.docs.get(reqs.items[1].op.load).?.path.?);
+    try std.testing.expect(c.launch_path == null);
 }
 
 test "core: a failed save-as names its target, falls back, and survives the retry" {

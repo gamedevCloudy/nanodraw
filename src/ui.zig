@@ -139,6 +139,7 @@ pub fn init(init_: std.process.Init, url: []const u8, mb: *core.Mailbox) !void {
     mailbox = mb;
     // The window closing must not stop the loop before core's quit flush runs; core's `.exit` ends the process.
     app = try nanoui.App.create(init_, .{ .name = "Nanodraw", .quit_on_last_window_closed = false });
+    app.onOpenFiles(&bridge, openFiles);
     try app.bind(&bridge);
     try app.registerEvent(CanvasEvent);
     try app.registerEvent(ViewEvent);
@@ -167,6 +168,12 @@ pub fn run() void {
         assert(std.Thread.getCurrentId() == main_thread);
         nanoui.runFor(1);
     }
+}
+
+/// A file double-clicked in Finder or dropped on the Dock icon. One canvas, so only the first of several opens.
+fn openFiles(_: *anyopaque, paths: []const []const u8) void {
+    if (paths.len == 0) return;
+    mailbox.post(.{ .open = .{ .path = gpa.dupe(u8, paths[0]) catch return, .via = .finder } });
 }
 
 /// Close button / Cmd+W: keep the window so core's quit flush goes through the canvas; core's `.exit` ends the process.
