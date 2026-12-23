@@ -13,6 +13,7 @@ export interface Bridge {
   openFile(): void;
   openPath(path: string): void;
   renameFile(path: string, name: string): void;
+  trashFile(path: string): void;
   copyLogs(): Promise<void>;
   onCanvasRequest(cb: (r: CanvasRequest) => void): void;
   canvasReply(r: CanvasReply): void;
@@ -60,5 +61,6 @@ export const bridge: Bridge = {
   openFile: () => fire("openFile"),
   openPath: (p) => fire("openPath", p),
   renameFile: (p, name) => fire("renameFile", p, name),
+  trashFile: (p) => fire("trashFile", p),
   copyLogs: async () => { await nanoui?.call("Bridge.copyLogs"); },
 };

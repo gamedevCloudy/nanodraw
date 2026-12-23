@@ -362,6 +362,14 @@ pub const Store = struct {
         return st.?;
     }
 
+    /// Drops the history row only; the file is the caller's business.
+    pub fn forget(self: *Store, path: Path) !void {
+        const st = try self.prepare("DELETE FROM files WHERE path = ?1");
+        defer _ = c.sqlite3_finalize(st);
+        try bindText(st, 1, path);
+        try stepDone(st);
+    }
+
     /// Moves the file, then the history row. Does not replace an existing destination.
     pub fn repath(self: *Store, from: Path, to: Path) !void {
         assert(std.fs.path.isAbsolute(from));
@@ -425,6 +433,11 @@ pub fn sameDirName(from: []const u8, name: []const u8) error{BadName}!void {
     else
         std.fs.path.extension(from);
     if (suf.len < 2 or !std.mem.endsWith(u8, name, suf) or name.len == suf.len) return error.BadName;
+}
+
+pub fn exists(path: []const u8) bool {
+    std.Io.Dir.accessAbsolute(io(), path, .{}) catch |e| return e != error.FileNotFound;
+    return true;
 }
 
 /// Creates `path` only when it does not exist. Does not replace an existing file.

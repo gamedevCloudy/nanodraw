@@ -71,6 +71,7 @@ pub const Event = union(enum) {
     open: struct { path: Path, via: OpenVia },
     save_as: Path,
     rename: struct { path: Path, name: []const u8 },
+    trash: Path,
     quit,
     // Posted by the ui.zig bridge when the canvas page calls back.
     canvas_ready,
@@ -108,6 +109,10 @@ pub const Core = struct {
     canvas_ready: bool = false,
     // A file Finder launched the app with, held until the canvas can load it. Lives in `arena`.
     launch_path: ?Path = null,
+    // The open file, to be trashed once blank doc `id` has replaced it: autosave would bring it back otherwise.
+    trash_next: ?struct { id: DocId, path: Path } = null,
+    // main.zig sets this to the system Trash; core itself never touches NanoUI.
+    trashFile: *const fn (path: []const u8) bool = noTrash,
     err: ?UiError = null,
     quit_at: ?i64 = null,
     save_failed: bool = false, // the newest write did not reach the disk
@@ -377,6 +382,7 @@ pub const Core = struct {
                 try self.saveAs(p);
             },
             .rename => |r| self.renameTo(r.path, r.name) catch |e| self.renameFailed(r.path, e),
+            .trash => |p| try self.trash(p),
             .quit => self.quit(),
             .canvas_ready => try self.canvasReady(),
             .canvas_reply => |r| {
@@ -441,6 +447,33 @@ pub const Core = struct {
         };
     }
 
+    fn trash(self: *Core, path: Path) !void {
+        const cur = self.docs.get(self.active).?;
+        if (cur.path == null or !std.mem.eql(u8, cur.path.?, path)) {
+            try self.trashNow(path);
+            return self.publish();
+        }
+        if (!self.canvas_ready) return self.notReady();
+        const kept = try self.arena.allocator().dupe(u8, path);
+        const id = try self.issue(.{ .path = null, .row = null });
+        _ = self.submit(.{ .load = id }, .user, null) catch |e| return self.submitFailed(e);
+        self.trash_next = .{ .id = id, .path = kept };
+    }
+
+    fn trashNow(self: *Core, path: Path) !void {
+        // A file that is already gone only needs its row removed.
+        if (!self.trashFile(path) and store_mod.exists(path)) {
+            return self.bannerFor("delete", std.fs.path.basename(path), "macOS didn't move it to the Trash. Check that you can write to its folder.");
+        }
+        self.err = null;
+        log.info("file trashed: {s}", .{path});
+        try self.store.forget(path);
+    }
+
+    fn noTrash(_: []const u8) bool {
+        return false;
+    }
+
     fn renameFailed(self: *Core, from: []const u8, e: anyerror) void {
         log.warn("rename {s} failed: {s}", .{ from, @errorName(e) });
         const why: []const u8 = switch (e) {
@@ -489,6 +522,10 @@ pub const Core = struct {
                 if (self.docs.get(id).?.path) |path| try self.store.touch(path, nowSeconds());
             },
             else => {},
+        };
+        if (self.trash_next) |t| if (p.op == .load and p.op.load == t.id) {
+            self.trash_next = null;
+            if (r.err == null) try self.trashNow(t.path); // else the open file could not be saved, so it stays
         };
         try self.route(p, r.err);
         // The canvas error does not say which file failed, so the banner names it.
@@ -899,6 +936,49 @@ test "core: quitting after a failed save asks instead of exiting" {
     }
     try std.testing.expect(asked);
     try std.testing.expect(c.quit_at == null);
+}
+
+test "core: trash drops a row, and the open file goes only after a blank replaces it" {
+    const Fake = struct {
+        var hits: u32 = 0;
+        fn trash(path: []const u8) bool {
+            hits += 1;
+            std.Io.Dir.deleteFileAbsolute(store_mod.io(), path) catch return false;
+            return true;
+        }
+    };
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    const c = &f.core;
+    c.trashFile = Fake.trash;
+    c.handle(.canvas_ready);
+    _ = c.takeEffects();
+    var bytes = "{}".*;
+    var w: Slot(WriteOutcome) = .{};
+    c.handle(.{ .doc_write = .{ .doc = c.active, .bytes = &bytes, .count = 1, .out = &w } });
+    _ = c.takeEffects();
+    const path = c.docs.get(c.active).?.path.?;
+
+    c.handle(.{ .trash = path });
+    try std.testing.expectEqual(@as(u32, 0), Fake.hits);
+    const rid = c.takeEffects()[0].canvas.request_id;
+    c.handle(.{ .canvas_reply = .{ .request_id = rid, .err = null } });
+    try std.testing.expectEqual(@as(u32, 1), Fake.hits);
+    try std.testing.expect(c.docs.get(c.active).?.path == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    try std.testing.expectEqual(@as(usize, 0), (try c.store.list(arena.allocator())).len);
+
+    // A row whose file is already gone is dropped; a file that will not go keeps its row and says so.
+    try c.store.touch("/gone/a.excalidraw", 1);
+    c.handle(.{ .trash = "/gone/a.excalidraw" });
+    try std.testing.expectEqual(@as(usize, 0), (try c.store.list(arena.allocator())).len);
+    c.trashFile = Core.noTrash;
+    try c.store.touch("/etc/hosts", 1);
+    c.handle(.{ .trash = "/etc/hosts" });
+    try std.testing.expectEqual(@as(usize, 1), (try c.store.list(arena.allocator())).len);
+    try std.testing.expect(std.mem.startsWith(u8, c.err.?.msg, "Couldn't delete hosts: "));
 }
 
 test "core: a failed save-as names its target, falls back, and survives the retry" {

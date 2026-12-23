@@ -33,6 +33,8 @@ pub fn main(init: std.process.Init) !void {
     var mailbox = core.Mailbox.init(gpa);
     var c = core.Core.init(gpa, &st) catch |e| die("core", e, "Nanodraw ran out of memory while starting. Close other apps and try again.", "");
 
+    c.trashFile = nanoui.shell.trash;
+
     const port = portFromEnv(init) catch |e| die("port", e, "The EXCALIDRAW_WS_PORT setting isn't a valid port number. Remove it or use a number from 1 to 65535.", "");
     // Bind failure is fatal: it doubles as the single-instance lock.
     var n = net.Net.listen(gpa, port, &mailbox) catch |e| {
@@ -86,7 +88,7 @@ fn coreLoop(gpa: std.mem.Allocator, c: *core.Core, mb: *core.Mailbox) void {
             c.handle(ev);
             switch (ev) { // ui posts gpa-owned paths; core dupes what it keeps
                 .open => |o| gpa.free(o.path),
-                .save_as => |p| gpa.free(p),
+                .save_as, .trash => |p| gpa.free(p),
                 .rename => |r| {
                     gpa.free(r.path);
                     gpa.free(r.name);

@@ -28,7 +28,7 @@ const ViewEvent = nanoui.Event("viewModel", view.ViewModel);
 
 /// JS -> Zig calls (`Bridge.canvasReady()` ...), run on the main thread. Paths posted are gpa-owned; main's core loop frees them.
 const Bridge = struct {
-    pub const nanoui_params = .{ .canvasReply = .{"r"}, .openPath = .{"path"}, .renameFile = .{ "path", "name" }, .saveAsRequested = .{"name"}, .saveFile = .{"name"}, .pickFile = .{"exts"}, .openUrl = .{"url"}, .notify = .{"detail"} };
+    pub const nanoui_params = .{ .canvasReply = .{"r"}, .openPath = .{"path"}, .renameFile = .{ "path", "name" }, .trashFile = .{"path"}, .saveAsRequested = .{"name"}, .saveFile = .{"name"}, .pickFile = .{"exts"}, .openUrl = .{"url"}, .notify = .{"detail"} };
 
     pub fn canvasReady(_: *Bridge) void {
         mailbox.post(.canvas_ready);
@@ -72,6 +72,10 @@ const Bridge = struct {
             return;
         };
         mailbox.post(.{ .rename = .{ .path = p, .name = n } });
+    }
+
+    pub fn trashFile(_: *Bridge, path: []const u8) void {
+        mailbox.post(.{ .trash = gpa.dupe(u8, path) catch return });
     }
 
     /// Save dialog for the bytes the page just PUT to /xfer/save (export image, library). Cancel is silent; a failed write is shown.

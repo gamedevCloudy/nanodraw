@@ -4,7 +4,8 @@ import logo from "./assets/logo.svg";
 import { copyLogs, getAgentEdits, getStatus, subscribe } from "./canvas";
 import { getDrawStyle, getGrid, getTheme, getThemeMode, palette, setDrawStyle, setGrid, setThemeMode, subscribeDraw, subscribeTheme, type DrawStyle, type ThemeMode } from "./theme";
 import { renameName, stemOf } from "./rename";
-import { bridge, type ViewModel } from "./generated/bridge";
+import { nameOf, readRemoved, recent, search, tagOf, writeRemoved } from "./files";
+import { bridge, type Row, type ViewModel } from "./generated/bridge";
 
 const ago = (t: number) => {
   const s = Math.max(0, Date.now() / 1000 - t);
@@ -15,11 +16,10 @@ type P = (typeof palette)["light"];
 const svg = { width: 16, height: 16, viewBox: "0 0 16 16", fill: "none", stroke: "currentColor", strokeWidth: 1.5, strokeLinecap: "round", strokeLinejoin: "round" } as const;
 const KEY = "nanodraw.sidebar";
 const wasCollapsed = () => { try { return localStorage.getItem(KEY) === "1"; } catch { return false; } };
-// Under a dated header a relative age just repeats the header, so only the last 24h is relative.
-const when = (t: number) => (Date.now() / 1000 - t < 86400 ? ago(t) : new Date(t * 1000).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
+const when = (t: number) => (Date.now() / 1000 - t < 86400 ? ago(t) : new Date(t * 1000).toLocaleDateString([], { month: "short", day: "numeric", year: new Date(t * 1000).getFullYear() === new Date().getFullYear() ? undefined : "numeric" }));
 // Excalidraw hears its shortcuts only while it has focus. A keyboard user (click detail 0) stays in the file list.
 const focusCanvas = () => document.querySelector<HTMLElement>(".excalidraw-container, .excalidraw")?.focus();
-type Ctx = { x: number; y: number; path: string; label: string; opener: HTMLElement | null };
+type Ctx = { x: number; y: number; row: Row; opener: HTMLElement | null };
 
 // Fixed popover: focus moves in, Escape closes and returns focus, position is clamped inside the window.
 function Pop({ x, y, opener, onClose, children, ...rest }: { x: number; y: number; opener: HTMLElement | null; onClose: () => void; children: React.ReactNode } & React.HTMLAttributes<HTMLDivElement>) {
@@ -31,7 +31,10 @@ function Pop({ x, y, opener, onClose, children, ...rest }: { x: number; y: numbe
     el.querySelector<HTMLElement>("button, input")?.focus();
   }, [x, y]);
   useEffect(() => {
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") { e.stopPropagation(); onClose(); opener?.focus(); } };
+    const k = (e: KeyboardEvent) => {
+      const items = [...ref.current!.querySelectorAll<HTMLElement>("[role=menuitem]")], step = e.key === "ArrowDown" ? 1 : e.key === "ArrowUp" ? -1 : 0;
+      if (step && items.length) { e.preventDefault(); e.stopPropagation(); items[(items.indexOf(document.activeElement as HTMLElement) + step + items.length) % items.length].focus(); }
+      if (e.key === "Escape") { e.stopPropagation(); onClose(); opener?.focus(); } };
     window.addEventListener("keydown", k, true);
     return () => window.removeEventListener("keydown", k, true);
   }, [onClose, opener]);
@@ -41,7 +44,7 @@ function Pop({ x, y, opener, onClose, children, ...rest }: { x: number; y: numbe
 function RenameInput({ path, label, done }: { path: string; label: string; done: (refocus: boolean, name?: string) => void }) {
   const [err, setErr] = useState("");
   const sent = useRef(false);
-  const suffix = label.slice(stemOf(path, label).length);
+  const suffix = label.slice(stemOf(path, label).length).replace(/^\.excalidraw$/, "");
   const commit = (v: string, refocus: boolean) => {
     if (sent.current) return;
     const r = renameName(path, label, v);
@@ -99,6 +102,9 @@ export function Sidebar() {
   const [ctx, setCtx] = useState<Ctx | null>(null);
   const [renaming, setRenaming] = useState<{ path: string; label: string } | null>(null);
   const aside = useRef<HTMLElement>(null);
+  const [query, setQuery] = useState("");
+  const [showAll, setShowAll] = useState(false);
+  const [removed, setRemoved] = useState(readRemoved);
   const [cursor, setCursor] = useState<string | null>(null); // the one row Tab stops at; arrows move it
   const closeMenus = useCallback(() => { setAppMenu(null); setCtx(null); }, []);
   useEffect(() => {
@@ -116,7 +122,11 @@ export function Sidebar() {
   };
   const off = !vm?.enabled;
   const all = vm?.sections.flatMap((s) => s.rows) ?? [];
-  const stop = (all.find((r) => r.path === cursor) ?? all.find((r) => r.active) ?? all[0])?.path;
+  const q = query.trim();
+  const rows = q ? search(all, q) : showAll ? all : recent(all, removed);
+  const stop = (rows.find((r) => r.path === cursor) ?? rows.find((r) => r.active) ?? rows[0])?.path;
+  const open = (r: Row, focus: boolean) => { if (r.active || begin(r.path)) bridge.openPath(r.path); setQuery(""); if (focus) focusCanvas(); };
+  const remove = (r: Row) => { const next = { ...removed, [r.path]: r.opened_at }; setRemoved(next); writeRemoved(next); closeMenus(); };
   const banner = vm?.banner && vm.banner !== dismissed ? vm.banner : null;
   const problem = banner ?? (st.s === "failed" ? "Couldn't save. Trying again…" : null);
   const vars = { "--bg": C.bg, "--border": C.border, "--text": C.text, "--muted": C.muted, "--row": C.row, "--rowText": C.rowText, "--btn": C.btn, "--accent": C.accent, "--accentText": C.accentText, "--err": C.err } as React.CSSProperties;
@@ -147,34 +157,39 @@ export function Sidebar() {
       </div>
       {!collapsed && <>
       <div style={{ display: "flex", gap: 8 }}>
-        <button className="sb-b pri" disabled={off} aria-busy={pend === "new" || undefined} onClick={() => { if (begin("new")) bridge.newFile(); focusCanvas(); }}>New file</button>
+        <button className="sb-b pri" disabled={off} aria-busy={pend === "new" || undefined} onClick={() => { if (begin("new")) bridge.newFile(); setQuery(""); focusCanvas(); }}>New file</button>
         <button className="sb-b" disabled={off} onClick={() => bridge.openFile()}>Open file</button>
       </div>
+      {!!all.length && <input className="sb-search" type="search" placeholder="Search files" aria-label="Search files" value={query} onChange={(e) => setQuery(e.currentTarget.value)}
+        onKeyDown={(e) => {
+          if (e.nativeEvent.isComposing) return;
+          if (e.key === "Escape") setQuery("");
+          else if (e.key === "Enter" && q && rows[0]) open(rows[0], true);
+          else if (e.key === "ArrowDown") { e.preventDefault(); aside.current?.querySelector<HTMLElement>("[data-open]")?.focus(); }
+        }} />}
       <div style={{ flex: 1, overflowY: "auto" }}>
         {vm?.enabled && vm.sections.length === 0 && <div style={{ color: C.muted }}><div style={{ color: C.text }}>No files yet</div><div style={{ fontSize: 12, marginTop: 2 }}>Draw on the canvas and it saves here on its own, or open an .excalidraw file.</div></div>}
         {!vm?.sections.length && !vm?.enabled && <div style={{ color: C.muted }}>Loading…</div>}
-        {vm?.sections.map((s) => (
-          <div key={s.header}>
-            <h2 className="sb-h">{s.header}</h2>
-            {s.rows.map((r) => (
-              <div key={r.path} onFocus={() => setCursor(r.path)} className={"sb-row" + (r.active || pend === r.path ? " on" : "")}>
-                {renaming?.path === r.path ? <RenameInput path={r.path} label={r.label} done={endRename} /> : <>
-                <button className="sb-open" tabIndex={r.path === stop ? 0 : -1} data-open={r.path} title={r.path} aria-label={r.label} aria-current={r.active ? "true" : undefined} aria-busy={pend === r.path || undefined} disabled={off}
-                  onClick={(e) => { if (r.active || begin(r.path)) bridge.openPath(r.path); if (e.detail) focusCanvas(); }}
-                  onKeyDown={(e) => { if (e.key === "F2") { e.preventDefault(); startRename(r.path, r.label); } }}
-                  onContextMenu={(e) => { e.preventDefault(); if (off) return; setAppMenu(null); setCtx({ x: e.clientX, y: e.clientY, path: r.path, label: r.label, opener: e.currentTarget }); }}>
-                  <div className="sb-lbl">{r.label}{r.dir && <span style={{ fontSize: 11, color: C.muted }}> · {r.dir}</span>}</div>
-                  <div style={{ fontSize: 11, color: C.muted }}>{when(r.opened_at)}</div>
-                  {r.err && <div style={{ fontSize: 11, color: C.err }}>{r.err}</div>}
-                </button>
-                <button className="sb-i sb-more" tabIndex={r.path === stop ? 0 : -1} aria-label={`Actions for ${r.label}`} aria-haspopup="menu" disabled={off} onPointerDown={(e) => e.stopPropagation()}
-                  onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setAppMenu(null); setCtx({ x: b.left, y: b.bottom + 2, path: r.path, label: r.label, opener: e.currentTarget }); }}>
-                  <svg {...svg}><circle cx="3" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="13" cy="8" r="0.8" fill="currentColor" stroke="none" /></svg>
-                </button></>}
-              </div>
-            ))}
+        {!!rows.length && <h2 className="sb-h">{q ? "Results" : showAll ? "All files" : "Recent"}</h2>}
+        {rows.map((r) => (
+          <div key={r.path} onFocus={() => setCursor(r.path)} className={"sb-row" + (r.active || pend === r.path ? " on" : "")}>
+            {renaming?.path === r.path ? <RenameInput path={r.path} label={r.label} done={endRename} /> : <>
+            <button className="sb-open" tabIndex={r.path === stop ? 0 : -1} data-open={r.path} title={r.path} aria-label={nameOf(r)} aria-current={r.active ? "true" : undefined} aria-busy={pend === r.path || undefined} disabled={off}
+              onClick={(e) => open(r, !!e.detail)}
+              onKeyDown={(e) => { if (e.key === "F2") { e.preventDefault(); startRename(r.path, r.label); } }}
+              onContextMenu={(e) => { e.preventDefault(); if (off) return; setAppMenu(null); setCtx({ x: e.clientX, y: e.clientY, row: r, opener: e.currentTarget }); }}>
+              <div className="sb-lbl">{nameOf(r)}</div>
+              <div style={{ fontSize: 11, color: C.muted, marginTop: 1 }}>{[when(r.opened_at), r.dir, tagOf(r)].filter(Boolean).join(" · ")}</div>
+              {r.err && <div style={{ fontSize: 11, color: C.err }}>{r.err}</div>}
+            </button>
+            <button className="sb-i sb-more" tabIndex={r.path === stop ? 0 : -1} aria-label={`Actions for ${nameOf(r)}`} aria-haspopup="menu" disabled={off} onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => { const b = e.currentTarget.getBoundingClientRect(); setAppMenu(null); setCtx({ x: b.left, y: b.bottom + 2, row: r, opener: e.currentTarget }); }}>
+              <svg {...svg}><circle cx="3" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="8" cy="8" r="0.8" fill="currentColor" stroke="none" /><circle cx="13" cy="8" r="0.8" fill="currentColor" stroke="none" /></svg>
+            </button></>}
           </div>
         ))}
+        {q && !rows.length && <div style={{ color: C.muted, padding: "8px 0" }}>No files match “{q}”. Use Open file for one Nanodraw hasn't opened before.</div>}
+        {!q && (showAll || rows.length < all.length) && <button className="sb-i sb-all" onClick={() => setShowAll(!showAll)}>{showAll ? "Show recent only" : `Show all ${all.length} files`}</button>}
       </div>
       {banner && <div role="alert" style={{ flex: "none", color: C.err, fontSize: 12 }}>
         <div style={{ overflowWrap: "anywhere", maxHeight: 96, overflowY: "auto" }}>{banner}</div>
@@ -195,8 +210,10 @@ export function Sidebar() {
         </button>}
       </>}
       {appMenu && <AppMenu x={appMenu.x} y={appMenu.y} opener={appMenu.opener} onClose={closeMenus} mode={themeMode} style={style} grid={grid} />}
-      {ctx && <Pop x={ctx.x} y={ctx.y} opener={ctx.opener} onClose={closeMenus} role="menu" aria-label={`Actions for ${ctx.label}`}>
-        <button role="menuitem" className="sb-b" style={{ padding: "6px 12px", display: "block", width: "100%" }} onClick={() => startRename(ctx.path, ctx.label)}>Rename</button>
+      {ctx && <Pop x={ctx.x} y={ctx.y} opener={ctx.opener} onClose={closeMenus} role="menu" aria-label={`Actions for ${nameOf(ctx.row)}`}>
+        <button role="menuitem" className="sb-mi" onClick={() => startRename(ctx.row.path, ctx.row.label)}>Rename</button>
+        {!ctx.row.active && recent(all, removed).includes(ctx.row) && <button role="menuitem" className="sb-mi" title="Keeps the file. Search still finds it." onClick={() => remove(ctx.row)}>Remove from recent</button>}
+        <button role="menuitem" className="sb-mi warn" onClick={() => { bridge.trashFile(ctx.row.path); closeMenus(); }}>Move to Trash</button>
       </Pop>}
     </aside>
   );
